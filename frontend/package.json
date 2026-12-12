@@ -31,8 +31,10 @@
     "eslint-plugin-react-hooks": "^7.1.1",
     "eslint-plugin-react-refresh": "^0.5.8",
     "globals": "^17.14.0",
+    "pyright": "^1.1.414",
     "typescript": "~6.0.3",
     "typescript-eslint": "^8.73.0",
+    "typescript-language-server": "^6.1.0",
     "vite": "^8.4.0",
     "wait-on": "^9.5.1"
   }

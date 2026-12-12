@@ -6,7 +6,7 @@ import "@xterm/xterm/css/xterm.css";
 type Session = { id: string; name: string; exited: boolean };
 type TerminalInstance = { terminal: Terminal };
 
-export default function TerminalPanel({ open, enabled, onClose }: { open: boolean; enabled: boolean; onClose(): void }) {
+export default function TerminalPanel({ open, enabled, fontSize, onClose }: { open: boolean; enabled: boolean; fontSize: number; onClose(): void }) {
   const [sessions, setSessions] = useState<Session[]>([]);
   const [activeId, setActiveId] = useState<string | null>(null);
   const containers = useRef<Record<string, HTMLDivElement | null>>({});
@@ -39,6 +39,10 @@ export default function TerminalPanel({ open, enabled, onClose }: { open: boolea
   }, []);
 
   useEffect(() => {
+    for (const instance of instances.current.values()) instance.terminal.options.fontSize = fontSize;
+  }, [fontSize]);
+
+  useEffect(() => {
     if (!open || !activeId) return;
     const container = containers.current[activeId];
     if (!container) return;
@@ -59,7 +63,7 @@ export default function TerminalPanel({ open, enabled, onClose }: { open: boolea
         cursorBlink: true,
         convertEol: true,
         fontFamily: '"Cascadia Code", "SFMono-Regular", Consolas, monospace',
-        fontSize: 13,
+        fontSize,
         theme: { background: "#1e1e1e", foreground: "#d4d4d4", cursor: "#aeafad", selectionBackground: "#264f78" },
         scrollback: 5000,
       });

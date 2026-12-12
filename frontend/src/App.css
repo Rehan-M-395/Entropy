@@ -10,9 +10,11 @@
 .title-actions { gap: 14px; }
 .command-hint { color: #777; font-size: 11px; }
 .title-actions button, .empty-explorer button, .welcome-state > button { color: #eee; background: #0e639c; border: 0; border-radius: 3px; padding: 5px 10px; cursor: pointer; }
+.title-actions .run-file-button { display: inline-flex; align-items: center; gap: 5px; background: #267344; }
+.run-file-button svg { width: 13px; height: 13px; fill: currentColor; }
 .workbench { display: flex; flex: 1; min-height: 0; }
 .activity-bar { width: 48px; flex: 0 0 48px; display: flex; align-items: center; flex-direction: column; gap: 12px; padding-top: 9px; background: #181818; border-right: 1px solid #252525; }
-.activity-bar button, .pane-heading button, .tree-actions button, .save-button, .tab-close, .error-banner button { border: 0; background: transparent; color: #888; cursor: pointer; display: grid; place-items: center; }
+.activity-bar button, .pane-heading button, .tree-actions button, .save-button, .editor-tool, .tab-close, .error-banner button { border: 0; background: transparent; color: #888; cursor: pointer; display: grid; place-items: center; }
 .activity-bar button { width: 45px; height: 42px; color: #777; border-left: 2px solid transparent; }
 .activity-bar button svg { width: 20px; height: 20px; }
 .activity-bar .activity-active { color: #eee; border-left-color: #75baff; }
@@ -20,6 +22,23 @@
 .activity-letter { font-size: 23px; line-height: 1; }
 .explorer-pane { width: 246px; flex: 0 0 246px; min-width: 180px; background: #181818; border-right: 1px solid #2b2b2b; overflow: auto; }
 .search-pane { width: 280px; flex: 0 0 280px; min-width: 220px; display: flex; flex-direction: column; background: #181818; border-right: 1px solid #2b2b2b; overflow: auto; }
+.problems-pane { width: 300px; flex: 0 0 300px; min-width: 220px; display: flex; flex-direction: column; background: #181818; border-right: 1px solid #2b2b2b; overflow: auto; }
+.problems-count { color: #999; font-size: 10px; }
+.problems-empty { padding: 14px 12px; color: #888; font-size: 12px; }
+.problems-files { overflow: auto; }
+.problems-file { border-bottom: 1px solid #292929; }
+.problems-file-heading { display: flex; justify-content: space-between; gap: 8px; padding: 8px 10px; color: #bbb; font-size: 11px; }
+.problems-file-heading span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.problem-item { width: 100%; display: flex; align-items: flex-start; gap: 7px; padding: 6px 10px 7px 18px; border: 0; text-align: left; background: transparent; color: #ccc; cursor: pointer; }
+.problem-item:hover { background: #2a2d2e; }
+.problem-item > svg { width: 13px; height: 13px; flex: 0 0 13px; margin-top: 1px; }
+.problem-error > svg { color: #f48771; }
+.problem-warning > svg { color: #cca700; }
+.problem-info > svg { color: #75baff; }
+.problem-text { min-width: 0; display: flex; flex-direction: column; gap: 3px; font-size: 11px; }
+.problem-text > span { overflow-wrap: anywhere; }
+.problem-text small { color: #888; font-size: 10px; }
+.git-pane { width: 280px; flex: 0 0 280px; min-width: 220px; position: relative; display: flex; flex-direction: column; background: #181818; border-right: 1px solid #2b2b2b; overflow: auto; }
 .search-form { padding: 8px 10px 7px; }
 .search-field { height: 29px; display: flex; align-items: center; gap: 6px; margin-bottom: 5px; padding: 0 6px; border: 1px solid #555; border-radius: 3px; background: #252526; }
 .search-field:focus-within { border-color: #007acc; }
@@ -50,6 +69,54 @@
 .search-result-row { width: 100%; display: flex; align-items: center; gap: 8px; padding: 3px 8px 3px 30px; border: 0; background: transparent; color: #aaa; cursor: pointer; text-align: left; font: 11px/1.45 "Cascadia Code", Consolas, monospace; }
 .search-line-number { width: 29px; flex: 0 0 29px; color: #737373; text-align: right; }
 .search-snippet { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.git-toolbar { display: flex; gap: 5px; padding: 7px 9px; border-bottom: 1px solid #2b2b2b; }
+.git-toolbar button { display: inline-flex; align-items: center; gap: 5px; padding: 4px 6px; border: 1px solid #444; border-radius: 3px; background: #252526; color: #bbb; cursor: pointer; font-size: 11px; }
+.git-toolbar button:hover { color: #fff; background: #333; }
+.git-toolbar button:disabled { opacity: .45; cursor: default; }
+.git-toolbar svg { width: 13px; height: 13px; }
+.git-branch-select { display: flex; align-items: center; gap: 7px; padding: 9px 11px; color: #aaa; border-bottom: 1px solid #2b2b2b; }
+.git-branch-select > svg { width: 15px; height: 15px; color: #aaa; }
+.git-branch-select select { flex: 1; min-width: 0; border: 1px solid #444; border-radius: 3px; padding: 4px 6px; background: #252526; color: #ddd; font: inherit; font-size: 11px; }
+.git-commit-box { padding: 9px; border-bottom: 1px solid #2b2b2b; }
+.git-commit-box textarea { width: 100%; min-height: 55px; resize: vertical; padding: 7px; border: 1px solid #444; border-radius: 3px; outline: none; background: #252526; color: #ddd; font: inherit; font-size: 11px; }
+.git-commit-box textarea:focus { border-color: #0e639c; }
+.git-commit-box > button { display: flex; align-items: center; justify-content: center; gap: 6px; width: 100%; margin-top: 6px; padding: 6px; border: 0; border-radius: 3px; background: #0e639c; color: white; cursor: pointer; font-size: 11px; }
+.git-commit-box > button:disabled { opacity: .45; cursor: default; }
+.git-commit-box svg { width: 14px; height: 14px; }
+.git-section { border-bottom: 1px solid #2b2b2b; padding: 3px 0; }
+.git-section-title { width: 100%; height: 26px; display: flex; align-items: center; gap: 5px; padding: 0 9px; border: 0; background: transparent; color: #bbb; cursor: pointer; text-align: left; font-size: 11px; font-weight: 600; }
+.git-section-title:hover { background: #242424; }
+.git-section-title > svg { width: 13px; height: 13px; }
+.git-section-title small { margin-left: auto; color: #888; font-weight: 400; }
+.git-file-row { display: flex; align-items: center; min-height: 25px; padding: 0 7px 0 26px; }
+.git-file-row:hover { background: #2a2d2e; }
+.git-file-name { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0; border: 0; background: transparent; color: #bbb; text-align: left; cursor: pointer; font: 11px "Cascadia Code", Consolas, monospace; }
+.git-file-name > svg { width: 13px; height: 13px; flex: 0 0 13px; color: #84c4ff; }
+.git-file-name > span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.git-file-name small { flex: 0 0 auto; color: #b5a66b; }
+.git-status-code.status-m, .git-status-code.status-r { color: #e2c08d; }
+.git-status-code.status-a, .git-status-code.status-\? { color: #8ccf7e; }
+.git-status-code.status-d { color: #f48771; }
+.git-stage-button { width: 22px; height: 22px; display: grid; place-items: center; border: 0; border-radius: 3px; background: transparent; color: #999; cursor: pointer; }
+.git-stage-button:hover { background: #444; color: #fff; }
+.git-stage-button svg { width: 14px; height: 14px; }
+.git-no-repo, .git-empty { display: flex; flex-direction: column; align-items: center; gap: 8px; padding: 24px 16px; color: #888; text-align: center; font-size: 12px; }
+.git-no-repo > svg { width: 22px; height: 22px; color: #aaa; }
+.git-no-repo p { margin: 0; }
+.git-no-repo button { padding: 6px 9px; border: 0; border-radius: 3px; background: #0e639c; color: #fff; cursor: pointer; }
+.git-loading { padding: 7px 10px; color: #888; font-size: 11px; }
+.git-error, .git-notice { margin: 7px 9px; padding: 7px 8px; border-radius: 3px; font-size: 11px; line-height: 1.4; overflow-wrap: anywhere; }
+.git-error { background: #5a1d1d; color: #ffd9d9; }
+.git-notice { background: #1f3a2b; color: #a9dfb9; }
+.git-history-item { display: flex; align-items: center; gap: 6px; padding: 5px 10px; color: #aaa; font-size: 10px; }
+.git-history-item code { flex: 0 0 auto; color: #8ccf7e; font-size: 10px; }
+.git-history-item span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.git-history-item small { margin-left: auto; flex: 0 0 auto; color: #777; }
+.git-diff-view { margin-top: 6px; border-top: 1px solid #333; }
+.git-diff-view > div { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 5px 9px; color: #bbb; font-size: 10px; }
+.git-diff-view > div strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.git-diff-view button { border: 0; background: transparent; color: #aaa; cursor: pointer; font-size: 17px; }
+.git-diff-view pre { max-height: 240px; overflow: auto; margin: 0; padding: 8px; background: #1e1e1e; color: #bbb; white-space: pre-wrap; overflow-wrap: anywhere; font: 10px/1.45 "Cascadia Code", Consolas, monospace; }
 .pane-heading { height: 36px; justify-content: space-between; padding: 0 7px 0 16px; color: #bbb; font-size: 11px; letter-spacing: .6px; }
 .pane-heading > div { gap: 3px; }
 .pane-heading button { width: 24px; height: 24px; }
@@ -76,6 +143,10 @@
 .row-actions { display: none; }
 .editor-area { position: relative; flex: 1; min-width: 0; display: flex; flex-direction: column; background: #1e1e1e; }
 .editor-tabs { height: 36px; flex: 0 0 36px; background: #181818; border-bottom: 1px solid #252525; overflow: hidden; }
+.editor-file-actions { display: flex; align-items: center; flex: 0 0 auto; margin-left: auto; background: #181818; }
+.editor-tool { width: 31px; height: 34px; flex: 0 0 31px; }
+.editor-tool:hover { color: #eee; background: #333; }
+.editor-tool svg { width: 14px; height: 14px; }
 .editor-tab { height: 36px; min-width: 112px; max-width: 220px; gap: 7px; padding: 0 10px; border: 0; border-right: 1px solid #252525; border-top: 1px solid transparent; background: #2d2d2d; color: #999; cursor: pointer; }
 .editor-tab.active { background: #1e1e1e; color: #eee; border-top-color: #75baff; }
 .editor-tab > svg { width: 14px; height: 14px; color: #84c4ff; }
@@ -84,7 +155,7 @@
 .tab-close { width: 19px; height: 19px; margin-left: auto; border-radius: 3px; }
 .tab-close:hover { background: #454545; color: #fff; }
 .tab-close svg { width: 13px; height: 13px; }
-.save-button { width: 35px; height: 34px; margin-left: auto; flex: 0 0 35px; }
+.save-button { width: 35px; height: 34px; margin-left: 0; flex: 0 0 35px; }
 .save-button svg { width: 15px; height: 15px; }
 .save-button:disabled { opacity: .35; cursor: default; }
 .editor-area > section { flex: 1; min-height: 0; }
@@ -116,6 +187,8 @@ kbd { display: inline-block; padding: 2px 5px; color: #bbb; border: 1px solid #4
 .status-bar > span { height: 100%; }
 .status-spacer { flex: 1; }
 .status-dot { width: 7px; height: 7px; border-radius: 50%; background: #a7e3a1; margin-right: 6px; }
+.status-branch { display: inline-flex; gap: 4px; align-items: center; }
+.status-branch svg { width: 12px; height: 12px; }
 .terminal-status { display: inline-flex; align-items: center; gap: 5px; height: 100%; padding: 0 8px; border: 0; background: transparent; color: #fff; cursor: pointer; font-size: 11px; }
 .terminal-status svg { width: 13px; height: 13px; }
 .terminal-status:hover, .terminal-status.active { background: #1688c9; }
@@ -141,6 +214,131 @@ kbd { display: inline-block; padding: 2px 5px; color: #bbb; border: 1px solid #4
 .terminal-empty button { border: 1px solid #555; background: #2a2a2a; color: #ddd; border-radius: 3px; padding: 5px 9px; cursor: pointer; }
 .terminal-error { position: absolute; left: 8px; right: 8px; bottom: 8px; display: flex; justify-content: space-between; align-items: center; padding: 7px 9px; background: #5a1d1d; color: #ffd9d9; font-size: 11px; }
 .terminal-error button { border: 0; color: inherit; background: transparent; cursor: pointer; }
+.run-panel { display: flex; flex-direction: column; flex: 0 0 245px; min-height: 140px; border-top: 1px solid #333; background: #1e1e1e; }
+.debug-panel { display: flex; flex-direction: column; flex: 0 0 300px; min-height: 170px; border-top: 1px solid #333; background: #1e1e1e; }
+.debug-hidden { display: none; }
+.debug-header { height: 34px; flex: 0 0 34px; display: flex; align-items: center; gap: 12px; padding-left: 12px; background: #181818; border-bottom: 1px solid #303030; color: #aaa; font-size: 10px; }
+.debug-header > span { color: #8ccf7e; }
+.debug-actions { display: flex; margin-left: auto; }
+.debug-actions button, .debug-evaluate button { width: 32px; height: 31px; border: 0; background: transparent; color: #aaa; cursor: pointer; }
+.debug-actions button:hover, .debug-evaluate button:hover { color: #fff; background: #333; }
+.debug-actions button:disabled, .debug-evaluate button:disabled { opacity: .4; cursor: default; }
+.debug-content { display: flex; flex: 1; min-height: 0; }
+.debug-content aside { width: 230px; flex: 0 0 230px; overflow: auto; border-right: 1px solid #333; }
+.debug-content h3 { padding: 6px 9px; margin: 0; color: #999; font-size: 10px; font-weight: 600; }
+.debug-row { padding: 4px 9px; color: #ccc; font: 11px ui-monospace, monospace; }
+.debug-row small { display: block; margin-top: 2px; color: #888; }
+.debug-console { flex: 1; min-width: 0; overflow: auto; padding: 8px; color: #ddd; font: 12px ui-monospace, monospace; }
+.debug-console pre { margin: 0 0 3px; white-space: pre-wrap; }
+.debug-error { color: #ff9999; }
+.debug-evaluate { display: flex; height: 32px; border-top: 1px solid #333; }
+.debug-evaluate input { flex: 1; min-width: 0; padding: 0 9px; border: 0; outline: 0; background: #252526; color: #ddd; font: 11px ui-monospace, monospace; }
+.debug-breakpoint::after { content: ""; display: block; width: 9px; height: 9px; margin: 4px 0 0 6px; border-radius: 50%; background: #e74856; }
+.run-hidden { display: none; }
+.run-header { height: 34px; flex: 0 0 34px; display: flex; align-items: center; justify-content: space-between; background: #181818; border-bottom: 1px solid #303030; }
+.run-heading, .run-tools { display: flex; align-items: center; }
+.run-heading { min-width: 0; gap: 9px; padding-left: 12px; color: #aaa; font-size: 10px; letter-spacing: .6px; }
+.run-heading > span { overflow: hidden; max-width: 460px; text-overflow: ellipsis; white-space: nowrap; color: #bbb; font-size: 11px; letter-spacing: 0; }
+.run-indicator { width: 7px; height: 7px; border-radius: 50%; background: #777; }
+.run-indicator.running { background: #8ccf7e; box-shadow: 0 0 5px #8ccf7e88; }
+.run-indicator.starting, .run-indicator.stopping { background: #e2c08d; }
+.run-tools button { width: 34px; height: 33px; border: 0; background: transparent; color: #999; cursor: pointer; }
+.run-tools button:hover { background: #333; color: #fff; }
+.run-tools button:disabled { opacity: .4; cursor: default; }
+.run-tools svg { width: 14px; height: 14px; }
+.run-output { flex: 1; min-height: 0; overflow: auto; padding: 8px 12px; color: #d4d4d4; font: 12px/1.5 "Cascadia Code", "SFMono-Regular", Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; }
+.run-output-stderr { color: #f48771; }
+.run-output-system { color: #999; }
+.run-empty { display: flex; flex-direction: column; gap: 10px; color: #777; }
+.run-empty span { display: inline-flex; align-items: center; gap: 5px; font-size: 11px; }
+.run-empty svg { width: 12px; height: 12px; }
+.run-input { height: 34px; flex: 0 0 34px; display: flex; align-items: center; gap: 5px; padding: 0 8px; border-top: 1px solid #303030; }
+.run-input input { flex: 1; min-width: 0; padding: 5px 7px; border: 1px solid #424242; border-radius: 3px; background: #252526; color: #ddd; font: inherit; font-size: 11px; }
+.run-input button { width: 27px; height: 25px; display: grid; place-items: center; border: 0; border-radius: 3px; background: #333; color: #bbb; cursor: pointer; }
+.run-input button:hover { background: #444; color: #fff; }
+.run-input button:disabled { opacity: .4; cursor: default; }
+.run-input svg { width: 13px; height: 13px; }
+.run-error { padding: 5px 10px; border-top: 1px solid #8c3030; background: #5a1d1d; color: #ffd9d9; font-size: 11px; }
+.activity-spacer { flex: 1; }
+.activity-bar button:last-child, .activity-bar button:nth-last-child(2) { flex: 0 0 40px; }
+.settings-pane, .extensions-pane { width: 300px; flex: 0 0 300px; min-width: 240px; display: flex; flex-direction: column; background: #181818; border-right: 1px solid #2b2b2b; overflow: auto; }
+.pane-heading > div button svg { width: 14px; height: 14px; }
+.settings-group { padding: 10px 13px 3px; border-bottom: 1px solid #2b2b2b; }
+.settings-group h3 { margin: 0 0 9px; color: #ddd; font-size: 12px; font-weight: 600; }
+.setting-row { min-height: 39px; display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 5px 0; color: #bbb; }
+.setting-row > span { display: flex; flex-direction: column; gap: 3px; }
+.setting-row strong { font-size: 11px; font-weight: 400; }
+.setting-row small { max-width: 165px; color: #777; font-size: 10px; line-height: 1.35; }
+.setting-row select { max-width: 145px; padding: 4px 6px; border: 1px solid #444; border-radius: 3px; background: #252526; color: #ddd; font: inherit; font-size: 10px; }
+.settings-toggle { width: 30px; height: 17px; position: relative; flex: 0 0 30px; border: 1px solid #666; border-radius: 10px; background: #333; cursor: pointer; }
+.settings-toggle span { position: absolute; top: 2px; left: 2px; width: 11px; height: 11px; border-radius: 50%; background: #bbb; transition: left .12s; }
+.settings-toggle.checked { border-color: #1688c9; background: #0e639c; }
+.settings-toggle.checked span { left: 15px; background: white; }
+.settings-footnote { display: flex; align-items: center; gap: 6px; padding: 12px; color: #777; font-size: 10px; }
+.settings-footnote svg { width: 13px; height: 13px; }
+.settings-error, .settings-notice { margin: 8px 10px; padding: 7px 8px; border-radius: 3px; font-size: 11px; overflow-wrap: anywhere; }
+.settings-error { background: #5a1d1d; color: #ffd9d9; }
+.settings-notice { background: #1f3a2b; color: #a9dfb9; }
+.extension-install-callout { display: flex; flex-direction: column; gap: 8px; margin: 10px; padding: 10px; border: 1px solid #353535; border-radius: 4px; background: #202020; }
+.extension-install-callout strong { color: #ddd; font-size: 11px; }
+.extension-install-callout p { margin: 5px 0 0; color: #888; font-size: 10px; line-height: 1.4; }
+.extension-install-callout code { background: #2c2c2c; color: #ccc; font: inherit; }
+.extension-install-callout > button, .extension-uninstall { display: inline-flex; align-items: center; justify-content: center; gap: 5px; padding: 6px 9px; border: 0; border-radius: 3px; background: #0e639c; color: #fff; cursor: pointer; font-size: 11px; }
+.extension-install-callout > button:disabled, .extension-uninstall:disabled { opacity: .45; cursor: default; }
+.extension-install-callout button svg, .extension-uninstall svg { width: 13px; height: 13px; }
+.extension-list-heading { display: flex; justify-content: space-between; padding: 9px 12px 6px; border-bottom: 1px solid #2a2a2a; color: #999; font-size: 10px; letter-spacing: .4px; }
+.extension-list-heading span { color: #777; }
+.extensions-empty { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 28px 15px; color: #888; text-align: center; font-size: 11px; }
+.extensions-empty > svg { width: 25px; height: 25px; color: #666; }
+.extensions-empty p { margin: 2px 0; }
+.extensions-empty small { color: #666; }
+.extension-list { padding: 4px 0; }
+.extension-card { width: 100%; display: flex; align-items: flex-start; gap: 9px; padding: 9px 11px; border: 0; background: transparent; color: #bbb; cursor: pointer; text-align: left; }
+.extension-card:hover { background: #242424; }
+.extension-card-icon { display: grid; place-items: center; width: 30px; height: 30px; flex: 0 0 30px; border-radius: 5px; background: #2b2b2b; color: #84c4ff; }
+.extension-card-icon svg { width: 17px; height: 17px; }
+.extension-card-copy { min-width: 0; display: flex; flex-direction: column; gap: 4px; }
+.extension-card-copy strong { color: #ddd; font-size: 11px; }
+.extension-card-copy small { color: #777; font-size: 9px; }
+.extension-card-copy > span { display: -webkit-box; overflow: hidden; color: #999; font-size: 10px; line-height: 1.4; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.extension-details { padding: 10px 12px; }
+.extension-back { display: inline-flex; align-items: center; gap: 4px; padding: 3px 0; border: 0; background: transparent; color: #aaa; cursor: pointer; font-size: 10px; }
+.extension-back svg { width: 13px; height: 13px; }
+.extension-detail-icon { display: grid; place-items: center; width: 48px; height: 48px; margin: 18px 0 10px; border-radius: 8px; background: #2b2b2b; color: #84c4ff; }
+.extension-detail-icon svg { width: 26px; height: 26px; }
+.extension-details h2 { margin: 0; color: #eee; font-size: 16px; font-weight: 500; }
+.extension-meta { margin-top: 4px; color: #888; font-size: 10px; }
+.extension-description { margin: 13px 0; color: #bbb; font-size: 11px; line-height: 1.5; }
+.extension-id { padding: 6px 7px; background: #222; color: #888; font: 10px monospace; }
+.extension-safety { margin: 11px 0; padding: 8px; border-radius: 3px; background: #3a321e; color: #e5cc8e; font-size: 10px; line-height: 1.4; }
+.extension-uninstall { background: #6b2727; }
+.extension-confirm { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; color: #ccc; font-size: 10px; }
+.extension-confirm span { flex: 1 0 100%; }
+.extension-confirm button { padding: 5px 8px; border: 1px solid #555; border-radius: 3px; background: #333; color: #ddd; cursor: pointer; }
+.extension-confirm button:first-of-type { border-color: #8c3030; background: #6b2727; }
+.extension-format { margin: auto 10px 10px; padding: 8px; border-top: 1px solid #333; color: #aaa; font-size: 10px; }
+.extension-format summary { cursor: pointer; }
+.extension-format pre { overflow: auto; padding: 7px; background: #222; color: #bbb; font-size: 9px; }
+.ide-shell[data-theme="light"] { background: #f3f3f3; color: #333; }
+.ide-shell[data-theme="light"] .title-bar, .ide-shell[data-theme="light"] .activity-bar, .ide-shell[data-theme="light"] .explorer-pane, .ide-shell[data-theme="light"] .search-pane, .ide-shell[data-theme="light"] .problems-pane, .ide-shell[data-theme="light"] .git-pane, .ide-shell[data-theme="light"] .settings-pane, .ide-shell[data-theme="light"] .extensions-pane { background: #f3f3f3; color: #333; border-color: #d4d4d4; }
+.ide-shell[data-theme="light"] .title-bar, .ide-shell[data-theme="light"] .pane-heading, .ide-shell[data-theme="light"] .editor-tabs { border-color: #d4d4d4; }
+.ide-shell[data-theme="light"] .brand strong, .ide-shell[data-theme="light"] .workspace-heading, .ide-shell[data-theme="light"] .settings-group h3, .ide-shell[data-theme="light"] .extension-card-copy strong { color: #222; }
+.ide-shell[data-theme="light"] .project-name, .ide-shell[data-theme="light"] .setting-row, .ide-shell[data-theme="light"] .tree-row, .ide-shell[data-theme="light"] .git-file-name { color: #444; }
+.ide-shell[data-theme="light"] .workspace-heading, .ide-shell[data-theme="light"] .editor-tabs, .ide-shell[data-theme="light"] .terminal-header, .ide-shell[data-theme="light"] .run-header { background: #e8e8e8; }
+.ide-shell[data-theme="light"] .tree-row:hover, .ide-shell[data-theme="light"] .extension-card:hover, .ide-shell[data-theme="light"] .git-file-row:hover { background: #e5e5e5; }
+.ide-shell[data-theme="light"] .tree-row.selected { background: #cce5ff; color: #111; }
+.ide-shell[data-theme="light"] .editor-area, .ide-shell[data-theme="light"] .welcome-state, .ide-shell[data-theme="light"] .terminal-panel, .ide-shell[data-theme="light"] .run-panel { background: #fff; }
+.ide-shell[data-theme="light"] .editor-tab { background: #e8e8e8; color: #555; border-color: #d4d4d4; }
+.ide-shell[data-theme="light"] .editor-tab.active { background: #fff; color: #222; }
+.ide-shell[data-theme="light"] .editor-file-actions { background: #e8e8e8; }
+.ide-shell[data-theme="light"] .welcome-state h1, .ide-shell[data-theme="light"] .extension-details h2 { color: #222; }
+.ide-shell[data-theme="light"] .search-field, .ide-shell[data-theme="light"] .git-branch-select select, .ide-shell[data-theme="light"] .git-commit-box textarea, .ide-shell[data-theme="light"] .setting-row select, .ide-shell[data-theme="light"] .run-input input { background: #fff; color: #333; border-color: #bbb; }
+.ide-shell[data-theme="light"] .search-field input, .ide-shell[data-theme="light"] .extension-description, .ide-shell[data-theme="light"] .extension-card { color: #444; }
+.ide-shell[data-theme="light"] .settings-group, .ide-shell[data-theme="light"] .git-section, .ide-shell[data-theme="light"] .git-commit-box, .ide-shell[data-theme="light"] .git-branch-select { border-color: #ddd; }
+.ide-shell[data-theme="light"] .git-toolbar button, .ide-shell[data-theme="light"] .search-actions button, .ide-shell[data-theme="light"] .replace-actions button { background: #eee; color: #333; border-color: #ccc; }
+.ide-shell[data-theme="light"] .git-diff-view pre, .ide-shell[data-theme="light"] .extension-id, .ide-shell[data-theme="light"] .extension-format pre { background: #f3f3f3; color: #333; }
+.ide-shell[data-theme="light"] .terminal-body, .ide-shell[data-theme="light"] .run-output { background: #fff; color: #222; }
+.ide-shell[data-theme="light"] .status-bar { background: #0067a8; }
 .desktop-required { min-height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center; background: #1e1e1e; color: #aaa; font: 14px system-ui, sans-serif; }
 .desktop-required > svg { color: #75baff; width: 42px; height: 42px; }
 .desktop-required h1 { color: #eee; font-size: 24px; font-weight: 500; }

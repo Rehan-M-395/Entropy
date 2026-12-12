@@ -1,0 +1,5 @@
+{
+  "name": "entropy-vendored-js-debug-adapter",
+  "private": true,
+  "type": "commonjs"
+}

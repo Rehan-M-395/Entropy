@@ -3,15 +3,32 @@ const fs = require("node:fs/promises");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
+const lsp = require("./lsp.cjs");
+const debug = require("./debug.cjs");
 
 const DEV_SERVER_URL = "http://localhost:5173";
 const windows = new Set();
 const workspaces = new Map();
 const terminalSessions = new Map();
+const runSessions = new Map();
 const ignoredSearchDirectories = new Set([".git", "node_modules", "dist", "build", "target", ".venv", "venv", "__pycache__"]);
 const SEARCH_FILE_LIMIT = 5000;
 const SEARCH_RESULT_LIMIT = 1500;
 const SEARCH_SIZE_LIMIT = 5 * 1024 * 1024;
+const GIT_OUTPUT_LIMIT = 1024 * 1024;
+const DEFAULT_SETTINGS = Object.freeze({
+  theme: "dark",
+  editorFontSize: 14,
+  editorFontFamily: "Cascadia Code",
+  tabSize: 2,
+  wordWrap: false,
+  minimap: false,
+  autoSave: "off",
+  autoSaveDelay: 1000,
+  terminalFontSize: 13,
+});
+let settingsQueue = Promise.resolve();
+let editorSessionQueue = Promise.resolve();
 
 function isTrustedSender(event) {
   const win = BrowserWindow.fromWebContents(event.sender);
@@ -28,6 +45,157 @@ function isTrustedSender(event) {
     return false;
   }
 }
+
+function settingsFilePath() {
+  return path.join(app.getPath("userData"), "settings.json");
+}
+
+function editorSessionFilePath() {
+  return path.join(app.getPath("userData"), "editor-session.json");
+}
+
+function persistEditorSession(session) {
+  const operation = editorSessionQueue.catch(() => {}).then(async () => {
+    const filePath = editorSessionFilePath();
+    await fs.mkdir(path.dirname(filePath), { recursive: true });
+    const temporary = `${filePath}.${randomUUID()}.tmp`;
+    await fs.writeFile(temporary, JSON.stringify(session), "utf8");
+    await fs.rename(temporary, filePath);
+  });
+  editorSessionQueue = operation;
+  return operation;
+}
+
+async function readSettingsFile() {
+  try {
+    const parsed = JSON.parse(await fs.readFile(settingsFilePath(), "utf8"));
+    return validateSettings(parsed, true);
+  } catch {
+    return { ...DEFAULT_SETTINGS };
+  }
+}
+
+function validateSettings(input, allowPartial = false) {
+  if (!input || typeof input !== "object" || Array.isArray(input)) throw new Error("Invalid settings object");
+  const result = allowPartial ? { ...DEFAULT_SETTINGS } : {};
+  const source = input;
+  const allowedKeys = Object.keys(DEFAULT_SETTINGS);
+  for (const key of Object.keys(source)) if (!allowedKeys.includes(key)) throw new Error(`Unsupported setting: ${key}`);
+  const values = { ...DEFAULT_SETTINGS, ...source };
+  if (!allowPartial && Object.keys(source).length !== allowedKeys.length) throw new Error("Incomplete settings object");
+  if (values.theme !== "dark" && values.theme !== "light") throw new Error("Invalid theme");
+  if (!Number.isInteger(values.editorFontSize) || values.editorFontSize < 10 || values.editorFontSize > 30) throw new Error("Editor font size must be 10–30");
+  if (!["Cascadia Code", "Consolas", "Fira Code", "JetBrains Mono", "Monaco"].includes(values.editorFontFamily)) throw new Error("Unsupported editor font family");
+  if (![2, 4, 8].includes(values.tabSize)) throw new Error("Tab size must be 2, 4, or 8");
+  if (typeof values.wordWrap !== "boolean" || typeof values.minimap !== "boolean") throw new Error("Invalid editor setting");
+  if (!["off", "afterDelay", "onFocusChange", "onWindowChange"].includes(values.autoSave)) throw new Error("Invalid auto-save setting");
+  if (![500, 1000, 2000, 5000].includes(values.autoSaveDelay)) throw new Error("Invalid auto-save delay");
+  if (!Number.isInteger(values.terminalFontSize) || values.terminalFontSize < 10 || values.terminalFontSize > 24) throw new Error("Terminal font size must be 10–24");
+  return { ...result, ...values };
+}
+
+ipcMain.handle("settings:get", async (event) => {
+  if (!isTrustedSender(event)) throw new Error("Untrusted IPC sender");
+  return readSettingsFile();
+});
+
+ipcMain.handle("settings:update", async (event, partial) => {
+  if (!isTrustedSender(event)) throw new Error("Untrusted IPC sender");
+  const updated = settingsQueue.catch(() => {}).then(async () => {
+    const current = await readSettingsFile();
+    const next = validateSettings({ ...current, ...partial });
+    const filePath = settingsFilePath();
+    const directory = path.dirname(filePath);
+    await fs.mkdir(directory, { recursive: true });
+    const temporary = `${filePath}.${randomUUID()}.tmp`;
+    await fs.writeFile(temporary, JSON.stringify(next, null, 2), "utf8");
+    await fs.rename(temporary, filePath);
+    return next;
+  });
+  settingsQueue = updated;
+  return updated;
+});
+
+function extensionManifestPath(extensionDirectory) {
+  return path.join(extensionDirectory, "entropy.extension.json");
+}
+
+function validateExtensionManifest(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Extension manifest must be a JSON object");
+  const { id, name, version, description = "", publisher = "Local" } = value;
+  if (typeof id !== "string" || !/^[a-z0-9][a-z0-9._-]{1,63}$/.test(id)) throw new Error("Manifest id must use 2–64 lowercase letters, numbers, dots, dashes, or underscores");
+  if (typeof name !== "string" || !name.trim() || name.length > 100) throw new Error("Manifest name is required and must be under 100 characters");
+  if (typeof version !== "string" || !/^\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9.-]+)?$/.test(version)) throw new Error("Manifest version must use semantic version format, such as 1.0.0");
+  if (typeof description !== "string" || description.length > 500) throw new Error("Manifest description must be under 500 characters");
+  if (typeof publisher !== "string" || !publisher.trim() || publisher.length > 100) throw new Error("Manifest publisher is invalid");
+  return { id, name: name.trim(), version, description, publisher: publisher.trim() };
+}
+
+async function listInstalledExtensions() {
+  const extensionRoot = path.join(app.getPath("userData"), "extensions");
+  await fs.mkdir(extensionRoot, { recursive: true });
+  const directories = await fs.readdir(extensionRoot, { withFileTypes: true });
+  const installed = [];
+  for (const entry of directories) {
+    if (!entry.isDirectory()) continue;
+    try {
+      const manifest = JSON.parse(await fs.readFile(extensionManifestPath(path.join(extensionRoot, entry.name)), "utf8"));
+      installed.push({ ...validateExtensionManifest(manifest), installed: true });
+    } catch { /* Ignore folders without a valid Entropy manifest. */ }
+  }
+  return installed.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+async function validateExtensionFolder(folder) {
+  let totalBytes = 0;
+  let fileCount = 0;
+  const pending = [folder];
+  while (pending.length) {
+    const current = pending.pop();
+    const entries = await fs.readdir(current, { withFileTypes: true });
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) throw new Error("Extensions cannot contain symbolic links");
+      const entryPath = path.join(current, entry.name);
+      if (entry.isDirectory()) pending.push(entryPath);
+      else if (entry.isFile()) {
+        fileCount += 1;
+        totalBytes += (await fs.stat(entryPath)).size;
+        if (fileCount > 2000 || totalBytes > 50 * 1024 * 1024) throw new Error("Extension package exceeds the 2,000-file or 50 MB limit");
+      }
+    }
+  }
+}
+
+ipcMain.handle("extensions:list", async (event) => {
+  if (!isTrustedSender(event)) throw new Error("Untrusted IPC sender");
+  return listInstalledExtensions();
+});
+
+ipcMain.handle("extensions:install", async (event) => {
+  if (!isTrustedSender(event)) throw new Error("Untrusted IPC sender");
+  const win = BrowserWindow.fromWebContents(event.sender);
+  const result = await dialog.showOpenDialog(win, { properties: ["openDirectory"] });
+  if (result.canceled || result.filePaths.length === 0) return null;
+  const source = await fs.realpath(result.filePaths[0]);
+  const manifest = validateExtensionManifest(JSON.parse(await fs.readFile(extensionManifestPath(source), "utf8")));
+  await validateExtensionFolder(source);
+  const extensionRoot = path.join(app.getPath("userData"), "extensions");
+  await fs.mkdir(extensionRoot, { recursive: true });
+  const destination = path.join(extensionRoot, manifest.id);
+  try { await fs.access(destination); throw new Error(`Extension ${manifest.id} is already installed`); }
+  catch (error) { if (error.code !== "ENOENT") throw error; }
+  await fs.cp(source, destination, { recursive: true, errorOnExist: true, force: false, dereference: false });
+  return manifest;
+});
+
+ipcMain.handle("extensions:uninstall", async (event, id) => {
+  if (!isTrustedSender(event)) throw new Error("Untrusted IPC sender");
+  if (typeof id !== "string" || !/^[a-z0-9][a-z0-9._-]{1,63}$/.test(id)) throw new Error("Invalid extension id");
+  const extensionRoot = path.join(app.getPath("userData"), "extensions");
+  const destination = path.resolve(extensionRoot, id);
+  if (!isWithin(extensionRoot, destination) || destination === extensionRoot) throw new Error("Invalid extension location");
+  await fs.rm(destination, { recursive: true, force: false });
+});
 
 function registerWorkspaceHandler(channel, handler) {
   ipcMain.handle(channel, async (event, ...args) => {
@@ -82,8 +250,130 @@ ipcMain.handle("workspace:open", async (event) => {
   if (result.canceled || result.filePaths.length === 0) return null;
 
   const workspace = await fs.realpath(result.filePaths[0]);
+  lsp.stop(win);
   workspaces.set(win, workspace);
+  await persistEditorSession({ workspace, openFiles: [], activePath: null });
   return { path: workspace, name: path.basename(workspace) || workspace };
+});
+
+ipcMain.handle("lsp:sync", async (event, documents) => {
+  if (!isTrustedSender(event)) throw new Error("Untrusted IPC sender");
+  const win = BrowserWindow.fromWebContents(event.sender);
+  const workspace = win && workspaces.get(win);
+  if (!win || !workspace) throw new Error("Open a workspace first");
+  if (!Array.isArray(documents) || documents.length > 100) throw new Error("Invalid language server document list");
+  const active = documents.filter((document) => document && typeof document.path === "string" && typeof document.text === "string" && document.text.length <= 2 * 1024 * 1024 && ["javascript", "javascriptreact", "typescript", "typescriptreact", "python", "go"].includes(document.languageId));
+  if (!active.length) { lsp.stop(win); return; }
+  const documentsByServer = {
+    typescript: active.filter((document) => document.languageId !== "python" && document.languageId !== "go"),
+    python: active.filter((document) => document.languageId === "python"),
+    go: active.filter((document) => document.languageId === "go"),
+  };
+  for (const [serverKind, serverDocuments] of Object.entries(documentsByServer)) {
+    if (serverDocuments.length && !lsp.isRunning(win, serverKind)) await lsp.start(win, workspace, serverKind);
+    if (!serverDocuments.length) lsp.stop(win, serverKind);
+  }
+  await Promise.all(Object.entries(documentsByServer).flatMap(([serverKind, serverDocuments]) => serverDocuments.map(async (document) => {
+    const safe = await resolveWorkspacePath(workspace, document.path);
+    if (!(await fs.stat(safe)).isFile()) throw new Error("Language server documents must be files");
+    await lsp.syncDocument(win, document.path, document.languageId, document.text, serverKind);
+  })));
+  lsp.closeMissing(win, {
+    typescript: new Set(documentsByServer.typescript.map((document) => document.path)),
+    python: new Set(documentsByServer.python.map((document) => document.path)),
+    go: new Set(documentsByServer.go.map((document) => document.path)),
+  });
+});
+
+ipcMain.handle("lsp:request", async (event, relativePath, method, params) => {
+  if (!isTrustedSender(event)) throw new Error("Untrusted IPC sender");
+  const win = BrowserWindow.fromWebContents(event.sender);
+  const workspace = win && workspaces.get(win);
+  if (!workspace) throw new Error("Open a workspace first");
+  if (typeof relativePath !== "string" || typeof method !== "string" || JSON.stringify(params ?? {}).length > 64 * 1024) throw new Error("Invalid language server request");
+  await resolveWorkspacePath(workspace, relativePath);
+  return lsp.execute(win, relativePath, method, params);
+});
+
+ipcMain.handle("debug:start", async (event, relativePath) => {
+  if (!isTrustedSender(event)) throw new Error("Untrusted IPC sender");
+  const win = BrowserWindow.fromWebContents(event.sender);
+  const workspace = win && workspaces.get(win);
+  if (!win || !workspace) throw new Error("Open a workspace before debugging");
+  const filePath = await resolveWorkspacePath(workspace, relativePath);
+  if (!(await fs.stat(filePath)).isFile()) throw new Error("Choose a source file to debug");
+  const extension = path.extname(filePath).toLowerCase();
+  const language = [".js", ".mjs", ".cjs"].includes(extension) ? "node" : extension === ".py" ? "python" : null;
+  if (!language) throw new Error("Debugging supports JavaScript and Python files");
+  return debug.start(win, workspace, filePath, language);
+});
+
+ipcMain.handle("debug:request", async (event, id, command, args) => {
+  if (!isTrustedSender(event)) throw new Error("Untrusted IPC sender");
+  const win = BrowserWindow.fromWebContents(event.sender);
+  if (!win || typeof id !== "string" || typeof command !== "string") throw new Error("Invalid debug request");
+  return debug.control(win, id, command, args);
+});
+
+ipcMain.handle("workspace:restore", async (event) => {
+  if (!isTrustedSender(event)) throw new Error("Untrusted IPC sender");
+  const win = BrowserWindow.fromWebContents(event.sender);
+  if (!win) throw new Error("Window is unavailable");
+  let session;
+  try { session = JSON.parse(await fs.readFile(editorSessionFilePath(), "utf8")); }
+  catch { return null; }
+  if (typeof session.workspace !== "string" || !Array.isArray(session.openFiles)) return null;
+  let workspace;
+  try {
+    workspace = await fs.realpath(session.workspace);
+    if (!(await fs.stat(workspace)).isDirectory()) return null;
+  } catch { return null; }
+  lsp.stop(win);
+  workspaces.set(win, workspace);
+  const openFiles = [];
+  for (const candidate of session.openFiles.slice(0, 100)) {
+    try {
+      const relativePath = assertRelativePath(candidate);
+      const filePath = await resolveWorkspacePath(workspace, relativePath);
+      if ((await fs.stat(filePath)).isFile()) openFiles.push(relativePath.split(path.sep).join("/"));
+    } catch { /* Missing or invalid files are skipped during session restore. */ }
+  }
+  const activePath = openFiles.includes(session.activePath) ? session.activePath : openFiles.at(-1) ?? null;
+  return { workspace: { path: workspace, name: path.basename(workspace) || workspace }, openFiles, activePath };
+});
+
+ipcMain.handle("editor:save-session", async (event, openFiles, activePath) => {
+  if (!isTrustedSender(event)) throw new Error("Untrusted IPC sender");
+  const win = BrowserWindow.fromWebContents(event.sender);
+  const workspace = win && workspaces.get(win);
+  if (!workspace) throw new Error("Open a workspace first");
+  if (!Array.isArray(openFiles) || openFiles.length > 100 || !openFiles.every((file) => typeof file === "string")) {
+    throw new Error("Invalid editor session");
+  }
+  const normalized = [...new Set(openFiles.map((file) => assertRelativePath(file).split(path.sep).join("/")))];
+  if (activePath !== null && (typeof activePath !== "string" || !normalized.includes(activePath))) throw new Error("Invalid active editor tab");
+  await persistEditorSession({ workspace, openFiles: normalized, activePath });
+});
+
+ipcMain.handle("workspace:choose-save-as", async (event, suggestedPath) => {
+  if (!isTrustedSender(event)) throw new Error("Untrusted IPC sender");
+  const win = BrowserWindow.fromWebContents(event.sender);
+  const workspace = win && workspaces.get(win);
+  if (!win || !workspace) throw new Error("Open a workspace before using Save As");
+  if (typeof suggestedPath !== "string") throw new Error("Invalid suggested file name");
+  const suggested = assertRelativePath(suggestedPath);
+  const result = await dialog.showSaveDialog(win, { defaultPath: path.join(workspace, suggested) });
+  if (result.canceled || !result.filePath) return null;
+  const selectedPath = path.resolve(result.filePath);
+  let safePath;
+  try { safePath = await fs.realpath(selectedPath); }
+  catch (error) {
+    if (error.code !== "ENOENT") throw error;
+    safePath = path.join(await fs.realpath(path.dirname(selectedPath)), path.basename(selectedPath));
+  }
+  if (!isWithin(workspace, safePath)) throw new Error("Save As must stay inside the selected workspace");
+  const relativePath = path.relative(workspace, selectedPath).split(path.sep).join("/");
+  return assertRelativePath(relativePath).split(path.sep).join("/");
 });
 
 registerWorkspaceHandler("workspace:list-directory", async (workspace, relativePath = ".") => {
@@ -244,6 +534,282 @@ ipcMain.handle("search:replace", async (event, query, replacement, caseSensitive
   return { replacementCount, filesChanged, changedPaths, truncated: files.length >= SEARCH_FILE_LIMIT };
 });
 
+function runGit(workspace, args, { timeoutMs = 30000, outputLimit = GIT_OUTPUT_LIMIT } = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn("git", args, {
+      cwd: workspace,
+      env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" },
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    let stdout = "";
+    let stderr = "";
+    let received = 0;
+    let settled = false;
+    const finish = (error, result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (error) reject(error);
+      else resolve(result);
+    };
+    const collect = (target) => (chunk) => {
+      received += chunk.length;
+      if (received > outputLimit) {
+        child.kill();
+        finish(new Error("Git output exceeded the allowed size"));
+        return;
+      }
+      if (target === "stdout") stdout += chunk.toString("utf8");
+      else stderr += chunk.toString("utf8");
+    };
+    child.stdout.on("data", collect("stdout"));
+    child.stderr.on("data", collect("stderr"));
+    child.on("error", (error) => finish(new Error(`Could not start Git: ${error.message}`)));
+    child.on("close", (code) => {
+      if (code === 0) finish(null, { stdout, stderr });
+      else finish(new Error(stderr.trim() || `Git exited with code ${code}`));
+    });
+    const timer = setTimeout(() => {
+      child.kill();
+      finish(new Error("Git command timed out"));
+    }, timeoutMs);
+    timer.unref();
+  });
+}
+
+async function ensureWorkspaceRepository(workspace) {
+  const { stdout } = await runGit(workspace, ["rev-parse", "--show-toplevel"]);
+  const repositoryRoot = await fs.realpath(stdout.trim());
+  if (repositoryRoot !== workspace) throw new Error("Open the repository root folder to use Git safely");
+  return repositoryRoot;
+}
+
+function parsePorcelainStatus(output) {
+  const items = output.split("\0");
+  const staged = [];
+  const unstaged = [];
+  for (let index = 0; index < items.length; index += 1) {
+    const item = items[index];
+    if (!item) continue;
+    const x = item[0];
+    const y = item[1];
+    const filePath = item.slice(3);
+    const untracked = x === "?" && y === "?";
+    const entry = { path: filePath, status: untracked ? "??" : `${x}${y}` };
+    if (untracked || y !== " ") unstaged.push(entry);
+    if (x !== " " && !untracked) staged.push(entry);
+    if (x === "R" || y === "R" || x === "C" || y === "C") index += 1;
+  }
+  return { staged, unstaged };
+}
+
+async function getGitStatus(workspace) {
+  try {
+    await ensureWorkspaceRepository(workspace);
+  } catch (error) {
+    if (String(error.message).includes("Open the repository root")) throw error;
+    return { isRepository: false, branch: null, branches: [], staged: [], unstaged: [] };
+  }
+  const [{ stdout: branchOutput }, { stdout: branchList }, { stdout: status }] = await Promise.all([
+    runGit(workspace, ["branch", "--show-current"]),
+    runGit(workspace, ["branch", "--format=%(refname:short)"]),
+    runGit(workspace, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]),
+  ]);
+  const files = parsePorcelainStatus(status);
+  return {
+    isRepository: true,
+    branch: branchOutput.trim() || "HEAD (detached)",
+    branches: branchList.split(/\r?\n/).filter(Boolean),
+    ...files,
+  };
+}
+
+ipcMain.handle("git:status", async (event) => {
+  if (!isTrustedSender(event)) throw new Error("Untrusted IPC sender");
+  const win = BrowserWindow.fromWebContents(event.sender);
+  const workspace = win && workspaces.get(win);
+  if (!workspace) throw new Error("Open a workspace first");
+  return getGitStatus(workspace);
+});
+
+ipcMain.handle("git:init", async (event) => {
+  if (!isTrustedSender(event)) throw new Error("Untrusted IPC sender");
+  const win = BrowserWindow.fromWebContents(event.sender);
+  const workspace = win && workspaces.get(win);
+  if (!workspace) throw new Error("Open a workspace first");
+  await runGit(workspace, ["init"]);
+  return getGitStatus(workspace);
+});
+
+ipcMain.handle("git:stage", async (event, relativePath, stage) => {
+  if (!isTrustedSender(event)) throw new Error("Untrusted IPC sender");
+  const win = BrowserWindow.fromWebContents(event.sender);
+  const workspace = win && workspaces.get(win);
+  if (!workspace) throw new Error("Open a workspace first");
+  if (typeof stage !== "boolean") throw new Error("Invalid stage action");
+  await ensureWorkspaceRepository(workspace);
+  const safeRelativePath = assertRelativePath(relativePath);
+  if (stage) {
+    await runGit(workspace, ["--literal-pathspecs", "add", "-A", "--", safeRelativePath]);
+  } else {
+    try {
+      await runGit(workspace, ["--literal-pathspecs", "restore", "--staged", "--", safeRelativePath]);
+    } catch (error) {
+      if (!String(error.message).includes("HEAD")) throw error;
+      await runGit(workspace, ["--literal-pathspecs", "rm", "--cached", "--", safeRelativePath]);
+    }
+  }
+  return getGitStatus(workspace);
+});
+
+ipcMain.handle("git:commit", async (event, message) => {
+  if (!isTrustedSender(event)) throw new Error("Untrusted IPC sender");
+  const win = BrowserWindow.fromWebContents(event.sender);
+  const workspace = win && workspaces.get(win);
+  if (!workspace) throw new Error("Open a workspace first");
+  if (typeof message !== "string" || !message.trim() || message.length > 5000) throw new Error("Enter a commit message (up to 5,000 characters)");
+  await ensureWorkspaceRepository(workspace);
+  await runGit(workspace, ["commit", "-m", message.trim()], { timeoutMs: 60000 });
+  return getGitStatus(workspace);
+});
+
+ipcMain.handle("git:diff", async (event, relativePath, staged = false) => {
+  if (!isTrustedSender(event)) throw new Error("Untrusted IPC sender");
+  const win = BrowserWindow.fromWebContents(event.sender);
+  const workspace = win && workspaces.get(win);
+  if (!workspace) throw new Error("Open a workspace first");
+  if (typeof staged !== "boolean") throw new Error("Invalid diff type");
+  await ensureWorkspaceRepository(workspace);
+  const safeRelativePath = assertRelativePath(relativePath);
+  const { stdout } = await runGit(workspace, ["--literal-pathspecs", "diff", "--no-ext-diff", "--no-color", ...(staged ? ["--cached"] : []), "--", safeRelativePath]);
+  return stdout;
+});
+
+ipcMain.handle("git:history", async (event) => {
+  if (!isTrustedSender(event)) throw new Error("Untrusted IPC sender");
+  const win = BrowserWindow.fromWebContents(event.sender);
+  const workspace = win && workspaces.get(win);
+  if (!workspace) throw new Error("Open a workspace first");
+  await ensureWorkspaceRepository(workspace);
+  const { stdout } = await runGit(workspace, ["log", "-n", "30", "--pretty=format:%H%x09%h%x09%an%x09%ad%x09%s", "--date=short"]);
+  return stdout.split(/\r?\n/).filter(Boolean).map((line) => {
+    const [hash, shortHash, author, date, ...subject] = line.split("\t");
+    return { hash, shortHash, author, date, subject: subject.join("\t") };
+  });
+});
+
+ipcMain.handle("git:branches:switch", async (event, branch) => {
+  if (!isTrustedSender(event)) throw new Error("Untrusted IPC sender");
+  const win = BrowserWindow.fromWebContents(event.sender);
+  const workspace = win && workspaces.get(win);
+  if (!workspace) throw new Error("Open a workspace first");
+  if (typeof branch !== "string" || !branch || branch.length > 255) throw new Error("Invalid branch name");
+  await ensureWorkspaceRepository(workspace);
+  const { stdout } = await runGit(workspace, ["branch", "--format=%(refname:short)"]);
+  const branches = stdout.split(/\r?\n/).filter(Boolean);
+  if (!branches.includes(branch)) throw new Error("Choose a local branch from the list");
+  await runGit(workspace, ["switch", "--", branch]);
+  return getGitStatus(workspace);
+});
+
+ipcMain.handle("git:remote", async (event, operation) => {
+  if (!isTrustedSender(event)) throw new Error("Untrusted IPC sender");
+  const win = BrowserWindow.fromWebContents(event.sender);
+  const workspace = win && workspaces.get(win);
+  if (!workspace) throw new Error("Open a workspace first");
+  if (operation !== "pull" && operation !== "push") throw new Error("Invalid Git operation");
+  await ensureWorkspaceRepository(workspace);
+  await runGit(workspace, operation === "pull" ? ["pull", "--ff-only"] : ["push"], { timeoutMs: 120000 });
+  return getGitStatus(workspace);
+});
+
+ipcMain.handle("run:start", async (event, relativePath) => {
+  if (!isTrustedSender(event)) throw new Error("Untrusted IPC sender");
+  const win = BrowserWindow.fromWebContents(event.sender);
+  const workspace = win && workspaces.get(win);
+  if (!win || !workspace) throw new Error("Open a workspace before running files");
+  const filePath = await resolveWorkspacePath(workspace, relativePath);
+  if (!(await fs.stat(filePath)).isFile()) throw new Error("Choose a file to run");
+
+  const extension = path.extname(filePath).toLowerCase();
+  let command;
+  let args;
+  if ([".js", ".mjs", ".cjs"].includes(extension)) {
+    command = process.env.ENTROPY_NODE_PATH || "node";
+    args = [filePath];
+  } else if (extension === ".py") {
+    command = process.platform === "win32" ? "python" : "python3";
+    args = ["-u", filePath];
+  } else if (extension === ".sh" && process.platform !== "win32") {
+    command = "bash";
+    args = [filePath];
+  } else if (extension === ".go") {
+    command = "go";
+    args = ["run", filePath];
+  } else {
+    throw new Error("Run supports JavaScript, Python, Go, and shell scripts on POSIX systems");
+  }
+
+  const activeCount = [...runSessions.values()].filter((session) => session.win === win).length;
+  if (activeCount >= 4) throw new Error("Stop a running process before starting another (maximum 4)");
+  const id = randomUUID();
+  const child = spawn(command, args, {
+    cwd: workspace,
+    env: { ...process.env, PYTHONUNBUFFERED: "1", FORCE_COLOR: "1" },
+    stdio: ["pipe", "pipe", "pipe"],
+    windowsHide: true,
+    detached: process.platform !== "win32",
+  });
+  runSessions.set(id, { child, win });
+  const send = (type, stream, value) => {
+    if (!win.isDestroyed()) win.webContents.send("run:event", { id, type, stream, value });
+  };
+  let outputBytes = 0;
+  let outputLimitReached = false;
+  const relay = (stream) => (data) => {
+    outputBytes += data.length;
+    if (outputBytes > 5 * 1024 * 1024) {
+      if (!outputLimitReached) {
+        outputLimitReached = true;
+        send("error", stream, "Process output exceeded 5 MB; stopping it.");
+        if (process.platform === "win32") child.kill("SIGTERM");
+        else { try { process.kill(-child.pid, "SIGTERM"); } catch { /* already exited */ } }
+      }
+      return;
+    }
+    send("data", stream, data.toString("utf8"));
+  };
+  child.stdout.on("data", relay("stdout"));
+  child.stderr.on("data", relay("stderr"));
+  child.on("error", (error) => send("error", "stderr", error.message));
+  child.on("close", (code, signal) => {
+    runSessions.delete(id);
+    send("exit", "system", { code, signal });
+  });
+  return { id, filePath: path.relative(workspace, filePath).split(path.sep).join("/") };
+});
+
+function getRunSession(event, id) {
+  if (!isTrustedSender(event)) throw new Error("Untrusted IPC sender");
+  if (typeof id !== "string") throw new Error("Invalid process session");
+  const session = runSessions.get(id);
+  if (!session || session.win !== BrowserWindow.fromWebContents(event.sender)) throw new Error("Process session is unavailable");
+  return session;
+}
+
+ipcMain.handle("run:input", (event, id, data) => {
+  const { child } = getRunSession(event, id);
+  if (typeof data !== "string" || data.length > 65536) throw new Error("Invalid process input");
+  child.stdin.write(data);
+});
+
+ipcMain.handle("run:stop", (event, id) => {
+  const { child } = getRunSession(event, id);
+  if (process.platform === "win32") child.kill("SIGTERM");
+  else { try { process.kill(-child.pid, "SIGTERM"); } catch { child.kill("SIGTERM"); } }
+});
+
 ipcMain.handle("terminal:start", async (event, columns = 80, rows = 24) => {
   if (!isTrustedSender(event)) throw new Error("Untrusted IPC sender");
   const win = BrowserWindow.fromWebContents(event.sender);
@@ -327,6 +893,8 @@ function createWindow() {
 
   windows.add(win);
   win.on("closed", () => {
+    lsp.stop(win);
+    debug.stopWindow(win);
     windows.delete(win);
     workspaces.delete(win);
     for (const [id, session] of terminalSessions) {
@@ -334,6 +902,13 @@ function createWindow() {
         if (process.platform === "win32") session.child.kill("SIGTERM");
         else { try { process.kill(-session.child.pid, "SIGTERM"); } catch { /* already exited */ } }
         terminalSessions.delete(id);
+      }
+    }
+    for (const [id, session] of runSessions) {
+      if (session.win === win) {
+        if (process.platform === "win32") session.child.kill("SIGTERM");
+        else { try { process.kill(-session.child.pid, "SIGTERM"); } catch { /* already exited */ } }
+        runSessions.delete(id);
       }
     }
   });
@@ -370,9 +945,15 @@ app.on("window-all-closed", () => {
 });
 
 app.on("before-quit", () => {
+  for (const win of windows) debug.stopWindow(win);
   for (const { child } of terminalSessions.values()) {
     if (process.platform === "win32") child.kill("SIGTERM");
     else { try { process.kill(-child.pid, "SIGTERM"); } catch { /* already exited */ } }
   }
   terminalSessions.clear();
+  for (const { child } of runSessions.values()) {
+    if (process.platform === "win32") child.kill("SIGTERM");
+    else { try { process.kill(-child.pid, "SIGTERM"); } catch { /* already exited */ } }
+  }
+  runSessions.clear();
 });

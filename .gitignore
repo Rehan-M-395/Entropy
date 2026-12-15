@@ -73,6 +73,10 @@ models/
 embeddings/
 vector_db/
 
+# Inference model directory
+inference/models/
+inference/venv/
+
 # =====================================
 # DOCKER & EXECUTION
 # =====================================

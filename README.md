@@ -33,6 +33,19 @@ npm run desktop
 
 For browser-only frontend development, run `npm run dev`. This does not provide desktop filesystem operations. To create a production frontend bundle, run `npm run build`.
 
+## Entropy AI chat
+
+The chat sidebar sends conversation messages to the FastAPI backend at `http://localhost:8000` by default. Start the backend from the repository root with:
+
+```sh
+cp backend/.env.example backend/.env
+# Set INFERENCE_SERVER_URL in backend/.env to the base URL of the Qwen/vLLM server.
+python3 -m pip install -r backend/requirements.txt
+python3 -m uvicorn backend.main:app --host 0.0.0.0 --port 8000
+```
+
+Set `VITE_ENTROPY_API_URL` before starting the frontend if the backend uses a different URL. The inference URL should be the server base address, without `/v1/chat/completions`.
+
 ## Implementation plan
 
 1. Inspect the current project and establish a secure Electron main/preload boundary. (Done.)

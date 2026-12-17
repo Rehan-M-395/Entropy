@@ -3,7 +3,7 @@ import type { editor as MonacoEditor } from "monaco-editor";
 import type { EntropySettings } from "../types/electron";
 import { registerMonacoLsp } from "../lsp/monacoLsp";
 import {
-  Blocks, Bug, ChevronDown, ChevronRight, CircleAlert, Code2, File, FilePlus2, Folder, FolderOpen, Play,
+  Blocks, Bot, Bug, ChevronDown, ChevronRight, CircleAlert, Code2, File, FilePlus2, Folder, FolderOpen, Play,
   FolderPlus, GitBranch, PanelLeftClose, RefreshCw, Save, Search as SearchIcon, Replace as ReplaceIcon,
   Settings as SettingsIcon, X,
   Terminal as TerminalIcon,
@@ -17,6 +17,7 @@ const SettingsPanel = lazy(() => import("../components/SettingsPanel"));
 const ExtensionsPanel = lazy(() => import("../components/ExtensionsPanel"));
 const DebugPanel = lazy(() => import("../components/DebugPanel"));
 const ProblemsPanel = lazy(() => import("../components/ProblemsPanel"));
+const ChatPanel = lazy(() => import("../components/ChatPanel"));
 
 type Entry = { name: string; kind: "file" | "directory" | "blocked" };
 type FileTab = { path: string; content: string; savedContent: string };
@@ -114,6 +115,7 @@ export default function IDELayout() {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [chatOpen, setChatOpen] = useState(true);
   const [terminalOpen, setTerminalOpen] = useState(false);
   const [terminalMounted, setTerminalMounted] = useState(false);
   const [runMounted, setRunMounted] = useState(false);
@@ -125,7 +127,8 @@ export default function IDELayout() {
   const [breakpoints, setBreakpoints] = useState<Record<string, number[]>>({});
   const breakpointDecorations = useRef<string[]>([]);
   const runRequestToken = useRef(0);
-  const [activeSidebar, setActiveSidebar] = useState<"explorer" | "search" | "problems" | "git" | "settings" | "extensions">("explorer");
+  const [activeSidebar, setActiveSidebar] = useState<"explorer" | "search" | "problems" | "git" | "settings" | "extensions" | "chat">("explorer");
+  const [chatMounted, setChatMounted] = useState(false);
   const [gitBranch, setGitBranch] = useState<string | null>(null);
   const [settings, setSettings] = useState<EntropySettings>(DEFAULT_SETTINGS);
   const [cursor, setCursor] = useState<CursorPosition>({ line: 1, column: 1 });
@@ -496,7 +499,7 @@ export default function IDELayout() {
     <div className="ide-shell" data-theme={settings.theme}>
       <header className="title-bar">
         <div className="brand"><span className="brand-mark"><Code2 /></span><strong>Entropy</strong><span className="title-separator">/</span><span className="project-name">{workspace?.name ?? "No workspace"}</span></div>
-        <div className="title-actions"><span className="command-hint">Workspace editor</span>{activePath && isRunnable(activePath) && <button className="run-file-button" title="Run active file (F5)" onClick={() => void requestRun(activePath)}><Play /> Run</button>}<button title="Open workspace" onClick={() => void chooseWorkspace()}>Open Folder</button></div>
+        <div className="title-actions"><span className="command-hint">Workspace editor</span>{activePath && isRunnable(activePath) && <button className="run-file-button" title="Run active file (F5)" onClick={() => void requestRun(activePath)}><Play /> Run</button>}<button title="Open workspace" onClick={() => void chooseWorkspace()}>Open Folder</button><button className={chatOpen ? "run-file-button" : ""} title="Toggle Entropy AI" aria-label="Toggle Entropy AI" onClick={() => { setChatMounted(true); setChatOpen((open) => !open); }}><Bot /> Entropy AI</button></div>
       </header>
       <div className="workbench">
         <aside className="activity-bar" aria-label="Activity bar">
@@ -555,6 +558,7 @@ export default function IDELayout() {
           {runMounted && <Suspense fallback={runOpen ? <div className="terminal-loading">Loading run output…</div> : null}><RunPanel open={runOpen} request={runRequest} onClose={() => setRunOpen(false)} /></Suspense>}
           {debugMounted && <Suspense fallback={debugOpen ? <div className="terminal-loading">Loading debugger…</div> : null}><DebugPanel open={debugOpen} request={debugRequest} breakpoints={debugRequest ? breakpoints[debugRequest.path] ?? [] : []} workspaceRoot={workspace?.path ?? ""} onFrame={revealDebugFrame} onClose={() => setDebugOpen(false)} /></Suspense>}
         </main>
+        {chatMounted && <div className="chat-panel-host" style={{ display: chatOpen ? "flex" : "none" }}><Suspense fallback={<aside className="chat-pane"><div className="pane-heading">ENTROPY AI</div></aside>}><ChatPanel /></Suspense></div>}
       </div>
       <footer className="status-bar"><span><span className="status-dot" />{workspace?.name ?? "No workspace"}</span>{gitBranch && <span className="status-branch"><GitBranch /> {gitBranch}</span>}<span className="status-spacer" />{activeTab && <><span>{languageFor(activeTab.path)}</span><span>UTF-8</span><span>LF</span><span>Spaces: 2</span><span>Ln {cursor.line}, Col {cursor.column}</span></>}<button className={terminalOpen ? "terminal-status active" : "terminal-status"} onClick={() => { setTerminalOpen((open) => !open); setRunOpen(false); setDebugOpen(false); setTerminalMounted(true); }}><TerminalIcon /> Terminal</button>{runMounted && <button className={runOpen ? "terminal-status active" : "terminal-status"} onClick={() => { setRunOpen((open) => !open); setTerminalOpen(false); setDebugOpen(false); }}><Play /> Run</button>}{debugMounted && <button className={debugOpen ? "terminal-status active" : "terminal-status"} onClick={() => { setDebugOpen((open) => !open); setTerminalOpen(false); setRunOpen(false); }}><Bug /> Debug</button>}</footer>
     </div>

@@ -41,6 +41,8 @@ contextBridge.exposeInMainWorld("entropy", Object.freeze({
   chooseSaveAsPath: (suggestedPath) => ipcRenderer.invoke("workspace:choose-save-as", suggestedPath),
   listDirectory: (relativePath = ".") => ipcRenderer.invoke("workspace:list-directory", relativePath),
   readFile: (relativePath) => ipcRenderer.invoke("workspace:read-file", relativePath),
+  executeWorkspaceTool: (name, args) => ipcRenderer.invoke("agent:execute-tool", name, args),
+  logToolEvent: (event) => ipcRenderer.send("agent:tool-log", event),
   writeFile: (relativePath, content) => ipcRenderer.invoke("workspace:write-file", relativePath, content),
   createEntry: (relativePath, kind) => ipcRenderer.invoke("workspace:create", relativePath, kind),
   renameEntry: (relativePath, newName) => ipcRenderer.invoke("workspace:rename", relativePath, newName),

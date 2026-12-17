@@ -395,6 +395,108 @@ registerWorkspaceHandler("workspace:list-directory", async (workspace, relativeP
   }));
 });
 
+const toolExcludedDirectories = new Set([".git", "node_modules", "dist", "build", "target", ".venv", "venv", "__pycache__", ".next", "coverage"]);
+const toolSecretPattern = /(^\.env(?:\.|$)|\.pem$|\.key$|\.p12$|\.pfx$|id_rsa|id_ed25519|credentials|secrets?\.)/i;
+function assertToolPath(relativePath = ".") {
+  if (typeof relativePath !== "string" || !relativePath || path.isAbsolute(relativePath) || relativePath.split(/[\\/]+/).some((part) => part === "..")) throw new Error("Path must stay inside the open workspace");
+  return relativePath === "." ? "." : relativePath;
+}
+function isSecretToolPath(relativePath) { return relativePath.split(/[\\/]+/).some((part) => toolSecretPattern.test(part)); }
+async function toolPath(workspace, relativePath, { allowRoot = false } = {}) {
+  const safe = assertToolPath(relativePath);
+  if (safe === "." && allowRoot) return workspace;
+  const resolved = await resolveWorkspacePath(workspace, safe);
+  if (isSecretToolPath(safe)) throw new Error("This file is excluded because it may contain credentials");
+  return resolved;
+}
+
+registerWorkspaceHandler("agent:execute-tool", async (workspace, name, args) => {
+  if (!args || typeof args !== "object" || Array.isArray(args)) throw new Error("Invalid tool arguments");
+  const maxEntries = 300;
+  const walk = async (start, recursive, maxDepth, includeHidden, callback) => {
+    const root = await toolPath(workspace, start || ".", { allowRoot: true });
+    const stat = await fs.stat(root);
+    if (!stat.isDirectory()) throw new Error("Path is not a directory");
+    const output = [];
+    let visited = 0;
+    const visit = async (dir, relative, depth) => {
+      if (depth > 32 || visited >= maxEntries) return;
+      const entries = await fs.readdir(dir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (visited >= maxEntries) break;
+        if ((!includeHidden && entry.name.startsWith(".")) || toolExcludedDirectories.has(entry.name)) continue;
+        const rel = relative ? `${relative}/${entry.name}` : entry.name;
+        if (isSecretToolPath(rel) || entry.isSymbolicLink()) continue;
+        const full = path.join(dir, entry.name);
+        let itemStat; try { itemStat = await fs.stat(full); } catch { continue; }
+        const item = { path: rel, type: itemStat.isDirectory() ? "directory" : "file" };
+        visited += 1;
+        await callback(item, full, itemStat, output);
+        if (recursive && itemStat.isDirectory() && (maxDepth == null || depth < maxDepth)) await visit(full, rel, depth + 1);
+      }
+    };
+    await visit(root, start === "." || !start ? "" : start, 0);
+    return output;
+  };
+  if (name === "list_files") return walk(args.path || ".", Boolean(args.recursive), args.max_depth ?? null, Boolean(args.include_hidden), async (item, _full, _stat, output) => output.push(item));
+  if (name === "search_files") {
+    const query = String(args.query || ""); if (!query) throw new Error("Search query is required");
+    const pattern = query.includes("*") || query.includes("?") ? new RegExp(`^${query.replace(/[.+^${}()|[\\]\\]/g, "\\$&").replaceAll("*", ".*").replaceAll("?", ".")}$`, "i") : null;
+    const limit = Math.min(Math.max(Number(args.max_results) || 50, 1), 200), matches = [];
+    await walk(args.path || ".", true, 32, false, async (item, _full, _stat, output) => {
+      output.push(item);
+      if (matches.length >= limit) return;
+      const namePart = item.path.split("/").pop();
+      if ((pattern ? pattern.test(namePart) : namePart.toLowerCase().includes(query.toLowerCase())) && (!args.extension || namePart.toLowerCase().endsWith(String(args.extension).startsWith(".") ? String(args.extension).toLowerCase() : `.${String(args.extension).toLowerCase()}`))) matches.push(item.path);
+    });
+    return { matches, truncated: matches.length >= limit };
+  }
+  if (name === "search_code") {
+    const query = String(args.query || ""); if (!query) throw new Error("Search query is required");
+    const limit = Math.min(Math.max(Number(args.max_results) || 50, 1), 100), matches = [];
+    const needle = args.case_sensitive ? query : query.toLowerCase();
+    await walk(args.path || ".", true, 32, false, async (item, full, stat) => {
+      if (item.type !== "file" || stat.size > 1024 * 1024 || (args.file_pattern && !new RegExp(`^${String(args.file_pattern).replace(/[.+^${}()|[\\]\\]/g, "\\$&").replaceAll("*", ".*").replaceAll("?", ".")}$`).test(path.basename(item.path)))) return;
+      let text; try { text = await fs.readFile(full, "utf8"); } catch { return; }
+      if (text.includes("\u0000")) return;
+      text.split(/\r?\n/).some((line, index) => {
+        if ((args.case_sensitive ? line : line.toLowerCase()).includes(needle)) matches.push({ path: item.path, line: index + 1, text: line.slice(0, 500) });
+        return matches.length >= limit;
+      });
+    });
+    return { matches, truncated: matches.length >= limit };
+  }
+  if (name === "read_file") {
+    const rel = assertToolPath(args.path); const full = await toolPath(workspace, rel);
+    const stat = await fs.stat(full); if (!stat.isFile()) throw new Error("Path is not a file");
+    if (stat.size > 1024 * 1024) throw new Error("File exceeds 1 MB. Read a smaller file or use a more focused search.");
+    const text = await fs.readFile(full, "utf8"); if (text.includes("\u0000")) throw new Error("Binary files cannot be read as text");
+    const lines = text.split(/\r?\n/); const start = Math.max(1, Number(args.start_line) || 1); const end = Math.min(lines.length, Number(args.end_line) || lines.length);
+    if (end < start) throw new Error("end_line must be greater than or equal to start_line");
+    return { path: rel, line_count: lines.length, start_line: start, end_line: end, content: lines.slice(start - 1, end).join("\n") };
+  }
+  if (name === "get_file_info") {
+    const rel = assertToolPath(args.path); const full = await toolPath(workspace, rel, { allowRoot: true }); const stat = await fs.stat(full);
+    return { path: rel, name: path.basename(full), type: stat.isDirectory() ? "directory" : "file", extension: stat.isFile() ? path.extname(full) : null, size_bytes: stat.isFile() ? stat.size : null, modified_at: stat.mtime.toISOString(), readable: Boolean(stat.mode & 0o444) };
+  }
+  throw new Error("Unknown local tool");
+});
+
+ipcMain.on("agent:tool-log", (event, payload) => {
+  if (!isTrustedSender(event) || !payload || typeof payload !== "object") return;
+  const allowedEvents = new Set(["round_start", "tool_start", "tool_complete", "round_complete"]);
+  if (!allowedEvents.has(payload.event) || typeof payload.round !== "number") return;
+  const redacted = (value, key = "") => {
+    if (/password|secret|token|credential|private.?key|api.?key/i.test(key)) return "[REDACTED]";
+    if (typeof value === "string") return /(^|[/\\])\.env(?:\.|$)|\.pem$|\.key$|id_rsa|id_ed25519|credentials/i.test(value) ? "[REDACTED]" : value;
+    if (Array.isArray(value)) return value.map((item) => redacted(item));
+    if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([childKey, child]) => [childKey, redacted(child, childKey)]));
+    return value;
+  };
+  const record = { ...redacted(payload), component: "electron" };
+  console.info(`entropy.tools ${JSON.stringify(record)}`);
+});
+
 registerWorkspaceHandler("workspace:read-file", async (workspace, relativePath) => {
   const filePath = await resolveWorkspacePath(workspace, relativePath);
   const stat = await fs.stat(filePath);

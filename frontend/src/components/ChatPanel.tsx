@@ -3,6 +3,23 @@ import { Bot, Check, Clipboard, LoaderCircle, MessageSquarePlus, Send, Pencil, T
 import { chatApi, type ChatMessage, type Conversation } from "../services/chatApi";
 
 type Message = Pick<ChatMessage, "role" | "content">;
+function toolStatus(name: string, args: Record<string, unknown>) {
+  const file = typeof args.path === "string" ? ` ${args.path}` : "";
+  if (name === "list_files") return "Listing workspace files…";
+  if (name === "read_file") return `Reading${file}…`;
+  if (name === "search_files") return "Searching project files…";
+  if (name === "search_code") return "Searching code…";
+  if (name === "get_file_info") return `Retrieving file information${file}…`;
+  return "Checking workspace request…";
+}
+function redactToolArgs(value: unknown, key = ""): unknown {
+  if (/password|secret|token|credential|private.?key|api.?key/i.test(key)) return "[REDACTED]";
+  if (typeof value === "string") return /(^|[/\\])\.env(?:\.|$)|\.pem$|\.key$|id_rsa|id_ed25519|credentials/i.test(value) ? "[REDACTED]" : value;
+  if (Array.isArray(value)) return value.map((item) => redactToolArgs(item));
+  if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([childKey, child]) => [childKey, redactToolArgs(child, childKey)]));
+  return value;
+}
+function emitToolLog(record: Record<string, unknown>) { window.entropy.logToolEvent(record); }
 
 function highlight(code: string) {
   const keywords = /\b(const|let|var|function|return|if|else|for|while|class|import|from|export|async|await|def|print|true|false|null|None|new|throw|try|catch|interface|type)\b/g;
@@ -72,6 +89,7 @@ export default function ChatPanel() {
   const [listLoading, setListLoading] = useState(true);
   const [prompt, setPrompt] = useState("");
   const [loading, setLoading] = useState(false);
+  const [toolActivity, setToolActivity] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -118,11 +136,38 @@ export default function ChatPanel() {
     setMessages((current) => [...current, { role: "user", content }]);
     setPrompt(""); setError(null); setLoading(true);
     try {
-      const payload = await chatApi.send(activeConversationId, content, controller.signal);
+      let payload = await chatApi.send(activeConversationId, content, controller.signal);
+      while (payload.status === "tool_calls") {
+        const roundStarted = performance.now();
+        const round = payload.iteration;
+        emitToolLog({ event: "round_start", round, tool_count: payload.tool_calls.length });
+        const results = await Promise.all(payload.tool_calls.map(async (call) => {
+          if (call.validation_error) {
+            emitToolLog({ event: "tool_start", round, call_id: call.id, tool: "invalid_tool", arguments: {}, status: "rejected" });
+            emitToolLog({ event: "tool_complete", round, call_id: call.id, tool: "invalid_tool", duration_ms: 0, status: "failure", error: "Tool arguments were rejected" });
+            return { tool_call_id: call.id, content: `Tool request rejected: ${call.validation_error}` };
+          }
+          const started = performance.now();
+          try {
+            const args = JSON.parse(call.function.arguments) as Record<string, unknown>;
+            setToolActivity(toolStatus(call.function.name, args));
+            emitToolLog({ event: "tool_start", round, call_id: call.id, tool: call.function.name, arguments: redactToolArgs(args) });
+            const result = await window.entropy.executeWorkspaceTool(call.function.name, args);
+            emitToolLog({ event: "tool_complete", round, call_id: call.id, tool: call.function.name, duration_ms: Number((performance.now() - started).toFixed(2)), status: "success" });
+            return { tool_call_id: call.id, content: JSON.stringify(result) };
+          } catch (reason) {
+            emitToolLog({ event: "tool_complete", round, call_id: call.id, tool: call.function.name, duration_ms: Number((performance.now() - started).toFixed(2)), status: "failure", error: reason instanceof Error ? reason.name : "Tool execution failed" });
+            return { tool_call_id: call.id, content: JSON.stringify({ error: reason instanceof Error ? reason.message : "Tool execution failed" }) };
+          }
+        }));
+        emitToolLog({ event: "round_complete", round, tool_count: payload.tool_calls.length, duration_ms: Number((performance.now() - roundStarted).toFixed(2)) });
+        payload = await chatApi.continue(activeConversationId, results, payload.iteration, controller.signal);
+      }
+      setToolActivity(null);
       setMessages((current) => [...current, { role: "assistant", content: payload.content }]);
       await refreshConversations();
     } catch (reason) { if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : "Could not reach Entropy AI."); }
-    finally { if (requestRef.current === controller) { requestRef.current = null; setLoading(false); inputRef.current?.focus(); } }
+    finally { if (requestRef.current === controller) { requestRef.current = null; setToolActivity(null); setLoading(false); inputRef.current?.focus(); } }
   };
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void send(); } };
 
@@ -132,7 +177,7 @@ export default function ChatPanel() {
     <div className="chat-messages" ref={scrollRef} aria-live="polite">
       {!messages.length && <div className="chat-empty"><span><Bot /></span><h2>How can I help?</h2><p>Ask a question to start a conversation.</p></div>}
       {messages.map((message, index) => <article key={index} className={`chat-message ${message.role}`}><div className="chat-avatar">{message.role === "assistant" ? <Bot /> : "You"}</div><div className="chat-bubble">{message.role === "assistant" ? <Markdown content={message.content} /> : <p>{message.content}</p>}</div></article>)}
-      {loading && <article className="chat-message assistant"><div className="chat-avatar"><Bot /></div><div className="chat-bubble chat-thinking"><LoaderCircle /> Entropy AI is thinking…</div></article>}
+      {loading && <article className="chat-message assistant"><div className="chat-avatar"><Bot /></div><div className="chat-bubble chat-thinking"><LoaderCircle /> {toolActivity || "Entropy AI is thinking…"}</div></article>}
       {error && <div className="chat-error" role="alert">{error}</div>}
     </div>
     <form className="chat-composer" onSubmit={(event) => void send(event)}><textarea ref={inputRef} value={prompt} onChange={(event) => setPrompt(event.target.value)} onKeyDown={onKeyDown} placeholder="Message Entropy AI…" rows={3} disabled={loading} aria-label="Message Entropy AI" /><div><span>Enter to send · Shift+Enter for newline</span><button type="submit" disabled={!prompt.trim() || loading} title="Send message"><Send /></button></div></form>

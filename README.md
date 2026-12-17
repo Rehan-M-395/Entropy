@@ -48,6 +48,10 @@ Set `VITE_ENTROPY_API_URL` before starting the frontend if the backend uses a di
 
 Conversations are stored in `conversations.sqlite3` under Electron's per-user application data folder (`frontend` by default, matching the current Electron package name), outside the project workspace. Set `ENTROPY_DATA_DIR` to override this location. SQLite is provided by Python's standard library. The backend creates the schema on startup and keeps history separate for each conversation.
 
+The chat tool loop sends Qwen's structured tool requests to the renderer, which invokes a narrow Electron preload API. Electron executes the five read-only tools against the currently opened workspace and returns bounded results to FastAPI; the server adds them to that conversation and resumes Qwen. Tool calls and tool results are retained in SQLite with their `tool_call_id` relationship and are omitted from the ordinary message display. The tools are `list_files`, `read_file`, `search_files`, `search_code`, and `get_file_info`. Workspace paths are resolved and checked in Electron, symlinks are skipped during traversal, common generated folders and credential files are excluded, and file/result sizes are capped.
+
+After configuring the inference URL and opening a workspace, try prompts such as “List the files in this project”, “Find where the IDE layout is defined”, or “Read the first 40 lines of backend/main.py”. The inference server must support OpenAI-compatible `tools` and `tool_calls` in chat completions. To run the offline persistence and tool-registry checks from the repository root, use `python -m unittest backend.tests.test_conversations backend.tests.test_tool_registry -v`.
+
 ## Implementation plan
 
 1. Inspect the current project and establish a secure Electron main/preload boundary. (Done.)

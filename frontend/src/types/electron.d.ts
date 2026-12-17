@@ -38,6 +38,8 @@ declare global {
       chooseSaveAsPath(suggestedPath: string): Promise<string | null>;
       listDirectory(relativePath?: string): Promise<Array<{ name: string; kind: "file" | "directory" | "blocked" }>>;
       readFile(relativePath: string): Promise<string>;
+      executeWorkspaceTool(name: string, args: Record<string, unknown>): Promise<unknown>;
+      logToolEvent(event: Record<string, unknown>): void;
       writeFile(relativePath: string, content: string): Promise<void>;
       createEntry(relativePath: string, kind: "file" | "directory"): Promise<void>;
       renameEntry(relativePath: string, newName: string): Promise<void>;

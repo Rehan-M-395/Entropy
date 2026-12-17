@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
-import { Bot, Check, Clipboard, LoaderCircle, MessageSquarePlus, Send } from "lucide-react";
+import { Bot, Check, Clipboard, LoaderCircle, MessageSquarePlus, Send, Pencil, Trash2 } from "lucide-react";
+import { chatApi, type ChatMessage, type Conversation } from "../services/chatApi";
 
-type Message = { role: "user" | "assistant"; content: string };
-const API_BASE = (import.meta.env.VITE_ENTROPY_API_URL || "http://localhost:8000").replace(/\/$/, "");
+type Message = Pick<ChatMessage, "role" | "content">;
 
 function highlight(code: string) {
   const keywords = /\b(const|let|var|function|return|if|else|for|while|class|import|from|export|async|await|def|print|true|false|null|None|new|throw|try|catch|interface|type)\b/g;
@@ -67,35 +67,68 @@ function CodeBlock({ code, language }: { code: string; language: string }) {
 
 export default function ChatPanel() {
   const [messages, setMessages] = useState<Message[]>([]);
+  const [conversations, setConversations] = useState<Conversation[]>([]);
+  const [conversationId, setConversationId] = useState<string | null>(null);
+  const [listLoading, setListLoading] = useState(true);
   const [prompt, setPrompt] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const requestRef = useRef<AbortController | null>(null);
+  const refreshConversations = async () => {
+    try { setConversations(await chatApi.list()); setError(null); }
+    catch (reason) { setError(reason instanceof Error ? reason.message : "Could not load conversations."); }
+    finally { setListLoading(false); }
+  };
+  useEffect(() => { const timer = window.setTimeout(() => void refreshConversations(), 0); return () => window.clearTimeout(timer); }, []);
   useEffect(() => { scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: "smooth" }); }, [messages, loading, error]);
+  const selectConversation = async (id: string) => {
+    requestRef.current?.abort(); requestRef.current = null; setLoading(false); setError(null);
+    try { const loaded = await chatApi.load(id); setConversationId(id); setMessages(loaded.messages); }
+    catch (reason) { setError(reason instanceof Error ? reason.message : "Could not load this conversation."); }
+  };
+  const newChat = async () => {
+    requestRef.current?.abort(); requestRef.current = null; setLoading(false); setError(null);
+    try { const created = await chatApi.create(); setConversationId(created.id); setMessages([]); await refreshConversations(); inputRef.current?.focus(); }
+    catch (reason) { setError(reason instanceof Error ? reason.message : "Could not create a conversation."); }
+  };
+  const renameConversation = async (conversation: Conversation) => {
+    const title = window.prompt("Rename conversation", conversation.title)?.trim();
+    if (!title || title === conversation.title) return;
+    try { await chatApi.rename(conversation.id, title); await refreshConversations(); }
+    catch (reason) { setError(reason instanceof Error ? reason.message : "Could not rename conversation."); }
+  };
+  const deleteConversation = async (conversation: Conversation) => {
+    if (!window.confirm(`Delete “${conversation.title}” and its messages?`)) return;
+    try { await chatApi.delete(conversation.id); if (conversationId === conversation.id) { setConversationId(null); setMessages([]); } await refreshConversations(); }
+    catch (reason) { setError(reason instanceof Error ? reason.message : "Could not delete conversation."); }
+  };
 
   const send = async (event?: FormEvent) => {
     event?.preventDefault();
     const content = prompt.trim();
     if (!content || loading) return;
-    const history = messages.map(({ role, content: text }) => ({ role, content: text }));
     const controller = new AbortController(); requestRef.current = controller;
+    let activeConversationId = conversationId;
+    if (!activeConversationId) {
+      try { const created = await chatApi.create(); activeConversationId = created.id; setConversationId(created.id); }
+      catch (reason) { setError(reason instanceof Error ? reason.message : "Could not create a conversation."); setLoading(false); return; }
+    }
     setMessages((current) => [...current, { role: "user", content }]);
     setPrompt(""); setError(null); setLoading(true);
     try {
-      const response = await fetch(`${API_BASE}/api/chat`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ messages: [...history, { role: "user", content }] }), signal: controller.signal });
-      const payload = await response.json().catch(() => ({}));
-      if (!response.ok) throw new Error(payload.detail || `Chat request failed (${response.status})`);
-      if (typeof payload.content !== "string") throw new Error("The inference server returned an invalid response.");
+      const payload = await chatApi.send(activeConversationId, content, controller.signal);
       setMessages((current) => [...current, { role: "assistant", content: payload.content }]);
-    } catch (reason) { if (!controller.signal.aborted) setError(reason instanceof TypeError ? "Could not connect to Entropy AI. Check that the backend is running and VITE_ENTROPY_API_URL is correct." : reason instanceof Error ? reason.message : "Could not reach Entropy AI."); }
+      await refreshConversations();
+    } catch (reason) { if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : "Could not reach Entropy AI."); }
     finally { if (requestRef.current === controller) { requestRef.current = null; setLoading(false); inputRef.current?.focus(); } }
   };
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void send(); } };
 
   return <aside className="chat-pane">
-    <header className="chat-header"><div><span className="chat-brand-icon"><Bot /></span><div><strong>Entropy AI</strong><small>Qwen coding assistant</small></div></div><button title="New chat" aria-label="New chat" onClick={() => { requestRef.current?.abort(); requestRef.current = null; setMessages([]); setPrompt(""); setError(null); setLoading(false); inputRef.current?.focus(); }}><MessageSquarePlus /></button></header>
+    <header className="chat-header"><div><span className="chat-brand-icon"><Bot /></span><div><strong>Entropy AI</strong><small>Qwen coding assistant</small></div></div><button title="New chat" aria-label="New chat" onClick={() => void newChat()}><MessageSquarePlus /></button></header>
+    <nav className="chat-history" aria-label="Conversation history"><div className="chat-history-heading">RECENT CHATS</div>{listLoading ? <div className="chat-history-empty">Loading conversations…</div> : conversations.length ? conversations.map((conversation) => <div className={`chat-history-row ${conversation.id === conversationId ? "selected" : ""}`} key={conversation.id}><button className="chat-history-title" title={conversation.title} onClick={() => void selectConversation(conversation.id)}>{conversation.title}</button><button title="Rename conversation" onClick={() => void renameConversation(conversation)}><Pencil /></button><button title="Delete conversation" onClick={() => void deleteConversation(conversation)}><Trash2 /></button></div>) : <div className="chat-history-empty">No saved conversations</div>}</nav>
     <div className="chat-messages" ref={scrollRef} aria-live="polite">
       {!messages.length && <div className="chat-empty"><span><Bot /></span><h2>How can I help?</h2><p>Ask a question to start a conversation.</p></div>}
       {messages.map((message, index) => <article key={index} className={`chat-message ${message.role}`}><div className="chat-avatar">{message.role === "assistant" ? <Bot /> : "You"}</div><div className="chat-bubble">{message.role === "assistant" ? <Markdown content={message.content} /> : <p>{message.content}</p>}</div></article>)}

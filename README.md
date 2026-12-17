@@ -35,16 +35,18 @@ For browser-only frontend development, run `npm run dev`. This does not provide 
 
 ## Entropy AI chat
 
-The chat sidebar sends conversation messages to the FastAPI backend at `http://localhost:8000` by default. Start the backend from the repository root with:
+The chat sidebar sends conversation messages to the FastAPI backend at `http://localhost:8001` by default. Start the backend from the repository root with:
 
 ```sh
 cp backend/.env.example backend/.env
 # Set INFERENCE_SERVER_URL in backend/.env to the base URL of the Qwen/vLLM server.
 python3 -m pip install -r backend/requirements.txt
-python3 -m uvicorn backend.main:app --host 0.0.0.0 --port 8000
+python3 -m uvicorn backend.main:app --host 0.0.0.0 --port 8001
 ```
 
 Set `VITE_ENTROPY_API_URL` before starting the frontend if the backend uses a different URL. The inference URL should be the server base address, without `/v1/chat/completions`.
+
+Conversations are stored in `conversations.sqlite3` under Electron's per-user application data folder (`frontend` by default, matching the current Electron package name), outside the project workspace. Set `ENTROPY_DATA_DIR` to override this location. SQLite is provided by Python's standard library. The backend creates the schema on startup and keeps history separate for each conversation.
 
 ## Implementation plan
 

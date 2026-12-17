@@ -9,6 +9,10 @@ from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field, field_validator
 from dotenv import load_dotenv
+if __package__:
+    from . import conversations
+else:
+    import conversations
 
 load_dotenv(Path(__file__).with_name(".env"))
 
@@ -44,7 +48,53 @@ class ChatMessage(BaseModel):
 
 
 class ChatRequest(BaseModel):
-    messages: list[ChatMessage] = Field(min_length=1, max_length=100)
+    conversation_id: str
+    message: str = Field(min_length=1, max_length=100000)
+
+
+class RenameConversationRequest(BaseModel):
+    title: str = Field(min_length=1, max_length=80)
+
+
+@app.on_event("startup")
+def initialize_conversation_database():
+    conversations.initialize()
+
+
+@app.post("/api/conversations")
+def create_conversation():
+    return conversations.create_conversation()
+
+
+@app.get("/api/conversations")
+def get_conversations():
+    return conversations.list_conversations()
+
+
+@app.get("/api/conversations/{conversation_id}")
+def get_conversation(conversation_id: str):
+    conversation = conversations.get_conversation(conversation_id)
+    if conversation is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    return conversation
+
+
+@app.patch("/api/conversations/{conversation_id}")
+def patch_conversation(conversation_id: str, body: RenameConversationRequest):
+    title = body.title.strip()
+    if not title:
+        raise HTTPException(status_code=422, detail="Conversation title cannot be blank")
+    conversation = conversations.rename_conversation(conversation_id, title)
+    if conversation is None:
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    return conversation
+
+
+@app.delete("/api/conversations/{conversation_id}")
+def remove_conversation(conversation_id: str):
+    if not conversations.delete_conversation(conversation_id):
+        raise HTTPException(status_code=404, detail="Conversation not found")
+    return {"deleted": True}
 
 
 def _send_chat(messages: list[dict[str, str]]) -> str:
@@ -79,6 +129,23 @@ def _send_chat(messages: list[dict[str, str]]) -> str:
     return content
 
 
+_conversation_locks: dict[str, asyncio.Lock] = {}
+
+
 @app.post("/api/chat")
 async def chat(body: ChatRequest):
-    return {"content": await asyncio.to_thread(_send_chat, [message.model_dump() for message in body.messages])}
+    lock = _conversation_locks.setdefault(body.conversation_id, asyncio.Lock())
+    async with lock:
+        user_message = await asyncio.to_thread(conversations.append_user_message, body.conversation_id, body.message)
+        if user_message is None:
+            raise HTTPException(status_code=404, detail="Conversation not found")
+        history = await asyncio.to_thread(conversations.conversation_messages, body.conversation_id)
+        try:
+            answer = await asyncio.to_thread(_send_chat, [{"role": item["role"], "content": item["content"]} for item in history or []])
+        except HTTPException:
+            raise
+        assistant_message = await asyncio.to_thread(conversations.append_assistant_message, body.conversation_id, answer)
+        if assistant_message is None:
+            raise HTTPException(status_code=404, detail="Conversation was deleted while generating a response")
+        conversation = await asyncio.to_thread(conversations.get_conversation, body.conversation_id)
+        return {"content": answer, "user_message": user_message, "assistant_message": assistant_message, "conversation": {key: conversation[key] for key in ("id", "title", "created_at", "updated_at")}}

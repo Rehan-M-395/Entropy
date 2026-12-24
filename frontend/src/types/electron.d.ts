@@ -10,6 +10,8 @@ export type EntropySettings = {
   autoSave: "off" | "afterDelay" | "onFocusChange" | "onWindowChange";
   autoSaveDelay: 500 | 1000 | 2000 | 5000;
   terminalFontSize: number;
+  aiChangeApproval: "ask" | "review" | "auto";
+  aiCommandApproval: "ask" | "review" | "auto";
 };
 
 export type EntropyExtension = { id: string; name: string; version: string; description: string; publisher: string; installed: true };
@@ -24,6 +26,7 @@ declare global {
         openFiles: string[];
         activePath: string | null;
       } | null>;
+      getProjectId(): Promise<string>;
       syncLanguageServer(documents: Array<{ path: string; languageId: string; text: string }>): Promise<void>;
       languageServerRequest(relativePath: string, method: string, params: Record<string, unknown>): Promise<unknown>;
       onLanguageDiagnostics(callback: (payload: { path: string; diagnostics: LspDiagnostic[] }) => void): () => void;
@@ -38,7 +41,18 @@ declare global {
       chooseSaveAsPath(suggestedPath: string): Promise<string | null>;
       listDirectory(relativePath?: string): Promise<Array<{ name: string; kind: "file" | "directory" | "blocked" }>>;
       readFile(relativePath: string): Promise<string>;
-      executeWorkspaceTool(name: string, args: Record<string, unknown>): Promise<unknown>;
+      executeWorkspaceTool(name: string, args: Record<string, unknown>, context?: { conversationId?: string; projectId?: string }): Promise<unknown>;
+      listWorkspaceProposals(): Promise<WorkspaceChangeProposal[]>;
+      acceptWorkspaceProposal(proposalId: string): Promise<WorkspaceChangeProposal & { applied: true }>;
+      rejectWorkspaceProposal(proposalId: string): Promise<WorkspaceChangeProposal>;
+      listAICommandProposals(): Promise<AICommandProposal[]>;
+      acceptAICommandProposal(proposalId: string): Promise<AICommandProposal>;
+      rejectAICommandProposal(proposalId: string): Promise<AICommandProposal>;
+      inputAICommand(processId: string, value: string): Promise<{ process_id: string; status: string }>;
+      stopAICommand(processId: string): Promise<{ process_id: string; stopped: boolean; status: string }>;
+      onAICommandEvent(callback: (event: { process_id: string; proposal_id: string; stream?: "stdout" | "stderr"; value?: string; status: string; exit_code?: number | null; error?: string }) => void): () => void;
+      markWorkspaceProposalConflict(proposalId: string, message: string): Promise<WorkspaceChangeProposal>;
+      onWorkspaceProposalApplied(callback: (payload: { path: string; change_type: "created" | "modified"; content: string }) => void): () => void;
       logToolEvent(event: Record<string, unknown>): void;
       writeFile(relativePath: string, content: string): Promise<void>;
       createEntry(relativePath: string, kind: "file" | "directory"): Promise<void>;
@@ -90,3 +104,29 @@ declare global {
     };
   }
 }
+
+export type WorkspaceChangeProposal = {
+  proposal_id: string;
+  path: string;
+  change_type: "created" | "modified";
+  old_content: string;
+  proposed_content: string;
+  status: "pending" | "accepted" | "rejected" | "conflict" | "failed";
+  created_at: string;
+  conversation_id?: string | null;
+  error?: string;
+};
+
+export type AICommandProposal = {
+  proposal_id: string;
+  command?: string;
+  working_directory: string;
+  status: "pending" | "running" | "completed" | "rejected" | "stopped" | "timeout" | "failed";
+  created_at: string;
+  conversation_id?: string;
+  process_id?: string;
+  stdout?: string;
+  stderr?: string;
+  exit_code?: number | null;
+  error?: string;
+};

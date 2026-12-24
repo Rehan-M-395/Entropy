@@ -3,6 +3,7 @@ const { contextBridge, ipcRenderer } = require("electron");
 contextBridge.exposeInMainWorld("entropy", Object.freeze({
   openWorkspace: () => ipcRenderer.invoke("workspace:open"),
   restoreWorkspace: () => ipcRenderer.invoke("workspace:restore"),
+  getProjectId: () => ipcRenderer.invoke("workspace:project-id"),
   syncLanguageServer: (documents) => ipcRenderer.invoke("lsp:sync", documents),
   languageServerRequest: (relativePath, method, params) => ipcRenderer.invoke("lsp:request", relativePath, method, params),
   onLanguageDiagnostics: (callback) => {
@@ -41,7 +42,26 @@ contextBridge.exposeInMainWorld("entropy", Object.freeze({
   chooseSaveAsPath: (suggestedPath) => ipcRenderer.invoke("workspace:choose-save-as", suggestedPath),
   listDirectory: (relativePath = ".") => ipcRenderer.invoke("workspace:list-directory", relativePath),
   readFile: (relativePath) => ipcRenderer.invoke("workspace:read-file", relativePath),
-  executeWorkspaceTool: (name, args) => ipcRenderer.invoke("agent:execute-tool", name, args),
+  executeWorkspaceTool: (name, args, context) => ipcRenderer.invoke("agent:execute-tool", name, args, context),
+  listWorkspaceProposals: () => ipcRenderer.invoke("agent:proposal:list"),
+  acceptWorkspaceProposal: (proposalId) => ipcRenderer.invoke("agent:proposal:accept", proposalId),
+  rejectWorkspaceProposal: (proposalId) => ipcRenderer.invoke("agent:proposal:reject", proposalId),
+  listAICommandProposals: () => ipcRenderer.invoke("agent:command:list"),
+  acceptAICommandProposal: (proposalId) => ipcRenderer.invoke("agent:command:accept", proposalId),
+  rejectAICommandProposal: (proposalId) => ipcRenderer.invoke("agent:command:reject", proposalId),
+  inputAICommand: (processId, value) => ipcRenderer.invoke("agent:command:input", processId, value),
+  stopAICommand: (processId) => ipcRenderer.invoke("agent:command:stop", processId),
+  onAICommandEvent: (callback) => {
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on("agent:command-event", listener);
+    return () => ipcRenderer.removeListener("agent:command-event", listener);
+  },
+  markWorkspaceProposalConflict: (proposalId, message) => ipcRenderer.invoke("agent:proposal:conflict", proposalId, message),
+  onWorkspaceProposalApplied: (callback) => {
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on("workspace:proposal-applied", listener);
+    return () => ipcRenderer.removeListener("workspace:proposal-applied", listener);
+  },
   logToolEvent: (event) => ipcRenderer.send("agent:tool-log", event),
   writeFile: (relativePath, content) => ipcRenderer.invoke("workspace:write-file", relativePath, content),
   createEntry: (relativePath, kind) => ipcRenderer.invoke("workspace:create", relativePath, kind),

@@ -38,7 +38,8 @@ def initialize() -> None:
                 title TEXT NOT NULL,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL,
-                title_is_custom INTEGER NOT NULL DEFAULT 0
+                title_is_custom INTEGER NOT NULL DEFAULT 0,
+                project_id TEXT
             );
             CREATE TABLE IF NOT EXISTS messages (
                 id TEXT PRIMARY KEY,
@@ -55,6 +56,11 @@ def initialize() -> None:
                 ON conversations(updated_at DESC);
         """)
         message_sql = db.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='messages'").fetchone()["sql"] or ""
+        conversation_columns = {row["name"] for row in db.execute("PRAGMA table_info(conversations)")}
+        if "project_id" not in conversation_columns:
+            # Existing rows remain NULL (global); no workspace metadata exists to assign safely.
+            db.execute("ALTER TABLE conversations ADD COLUMN project_id TEXT")
+        db.execute("CREATE INDEX IF NOT EXISTS idx_conversations_project_updated ON conversations(project_id, updated_at DESC, id)")
         if "'tool'" not in message_sql:
             db.execute("PRAGMA foreign_keys=OFF")
             db.executescript("""
@@ -87,39 +93,39 @@ def now() -> str:
     return datetime.now(timezone.utc).isoformat()
 
 
-def create_conversation() -> dict:
+def create_conversation(project_id: str | None = None) -> dict:
     stamp, conversation_id = now(), str(uuid4())
     with connect() as db:
-        db.execute("INSERT INTO conversations(id,title,created_at,updated_at) VALUES(?,?,?,?)", (conversation_id, "New Chat", stamp, stamp))
-        row = db.execute("SELECT id,title,created_at,updated_at FROM conversations WHERE id=?", (conversation_id,)).fetchone()
+        db.execute("INSERT INTO conversations(id,title,created_at,updated_at,project_id) VALUES(?,?,?,?,?)", (conversation_id, "New Chat", stamp, stamp, project_id))
+        row = db.execute("SELECT id,title,created_at,updated_at,project_id FROM conversations WHERE id=?", (conversation_id,)).fetchone()
     return dict(row)
 
 
-def list_conversations() -> list[dict]:
+def list_conversations(project_id: str | None = None) -> list[dict]:
     with connect() as db:
-        rows = db.execute("SELECT id,title,created_at,updated_at FROM conversations ORDER BY updated_at DESC, id").fetchall()
+        rows = db.execute("SELECT id,title,created_at,updated_at,project_id FROM conversations WHERE project_id IS ? ORDER BY updated_at DESC, id", (project_id,)).fetchall()
     return [dict(row) for row in rows]
 
 
-def get_conversation(conversation_id: str) -> dict | None:
+def get_conversation(conversation_id: str, project_id: str | None = None) -> dict | None:
     with connect() as db:
-        conversation = db.execute("SELECT id,title,created_at,updated_at FROM conversations WHERE id=?", (conversation_id,)).fetchone()
+        conversation = db.execute("SELECT id,title,created_at,updated_at,project_id FROM conversations WHERE id=? AND project_id IS ?", (conversation_id, project_id)).fetchone()
         if not conversation:
             return None
         messages = db.execute("SELECT id,conversation_id,role,content,created_at FROM messages WHERE conversation_id=? AND role IN ('user','assistant') AND tool_calls IS NULL ORDER BY created_at, rowid", (conversation_id,)).fetchall()
     return {**dict(conversation), "messages": [dict(message) for message in messages]}
 
 
-def rename_conversation(conversation_id: str, title: str) -> dict | None:
+def rename_conversation(conversation_id: str, title: str, project_id: str | None = None) -> dict | None:
     with connect() as db:
-        cursor = db.execute("UPDATE conversations SET title=?, title_is_custom=1, updated_at=? WHERE id=?", (title, now(), conversation_id))
-        row = db.execute("SELECT id,title,created_at,updated_at FROM conversations WHERE id=?", (conversation_id,)).fetchone() if cursor.rowcount else None
+        cursor = db.execute("UPDATE conversations SET title=?, title_is_custom=1, updated_at=? WHERE id=? AND project_id IS ?", (title, now(), conversation_id, project_id))
+        row = db.execute("SELECT id,title,created_at,updated_at,project_id FROM conversations WHERE id=?", (conversation_id,)).fetchone() if cursor.rowcount else None
     return dict(row) if row else None
 
 
-def delete_conversation(conversation_id: str) -> bool:
+def delete_conversation(conversation_id: str, project_id: str | None = None) -> bool:
     with connect() as db:
-        cursor = db.execute("DELETE FROM conversations WHERE id=?", (conversation_id,))
+        cursor = db.execute("DELETE FROM conversations WHERE id=? AND project_id IS ?", (conversation_id, project_id))
     return cursor.rowcount > 0
 
 

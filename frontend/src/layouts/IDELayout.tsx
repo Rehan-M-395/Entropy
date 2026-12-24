@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import type { editor as MonacoEditor } from "monaco-editor";
-import type { EntropySettings } from "../types/electron";
+import type { EntropySettings, WorkspaceChangeProposal } from "../types/electron";
 import { registerMonacoLsp } from "../lsp/monacoLsp";
 import {
   Blocks, Bot, Bug, ChevronDown, ChevronRight, CircleAlert, Code2, File, FilePlus2, Folder, FolderOpen, Play,
@@ -46,7 +46,7 @@ const isRunnable = (filePath: string) => {
 };
 const DEFAULT_SETTINGS: EntropySettings = {
   theme: "dark", editorFontSize: 14, editorFontFamily: "Cascadia Code", tabSize: 2,
-  wordWrap: false, minimap: false, autoSave: "off", autoSaveDelay: 1000, terminalFontSize: 13,
+  wordWrap: false, minimap: false, autoSave: "off", autoSaveDelay: 1000, terminalFontSize: 13, aiChangeApproval: "ask", aiCommandApproval: "ask",
 };
 const languageFor = (filePath: string) => {
   const extension = filePath.split(".").pop()?.toLowerCase();
@@ -105,7 +105,7 @@ function TreeNode(props: TreeNodeProps) {
 }
 
 export default function IDELayout() {
-  const [workspace, setWorkspace] = useState<{ path: string; name: string } | null>(null);
+  const [workspace, setWorkspace] = useState<{ path: string; name: string; projectId: string } | null>(null);
   const [rootEntries, setRootEntries] = useState<Entry[]>([]);
   const [childrenByPath, setChildrenByPath] = useState<Record<string, Entry[]>>({});
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
@@ -198,7 +198,8 @@ export default function IDELayout() {
     try {
       const selected = await window.entropy.openWorkspace();
       if (!selected) return;
-      setWorkspace(selected);
+      const projectId = await window.entropy.getProjectId();
+      setWorkspace({ ...selected, projectId });
       setGitBranch(null);
       setTabs([]);
       setActivePath(null);
@@ -252,6 +253,51 @@ export default function IDELayout() {
     }
   }, [refreshDirectory]);
 
+  const acceptAIProposal = useCallback(async (proposal: WorkspaceChangeProposal) => {
+    const openTab = tabsRef.current.find((tab) => tab.path === proposal.path);
+    if (openTab && isDirty(openTab)) {
+      const saveManual = window.confirm(`The editor has unsaved changes in ${proposal.path}. Click OK to save your manual version and mark this AI proposal stale. Click Cancel to keep the proposal pending; resolve or discard the editor changes before retrying.`);
+      if (!saveManual) throw new Error("The proposal is still pending. Resolve or discard the unsaved editor changes before applying it.");
+      if (!(await saveTab(openTab))) throw new Error("The manual editor changes could not be saved; the AI proposal remains pending.");
+      const message = "Manual editor changes were saved. This proposal is stale; ask Entropy AI for a fresh proposal against the saved file.";
+      await window.entropy.markWorkspaceProposalConflict(proposal.proposal_id, message);
+      throw new Error(message);
+    }
+    const editor = activePath === proposal.path ? editorRef.current : null;
+    editor?.updateOptions({ readOnly: true });
+    try {
+      return await window.entropy.acceptWorkspaceProposal(proposal.proposal_id);
+    } finally {
+      editor?.updateOptions({ readOnly: false });
+    }
+  }, [activePath, saveTab]);
+
+  useEffect(() => window.entropy.onWorkspaceProposalApplied(({ path: changedPath, content, change_type }) => {
+    const currentTab = tabsRef.current.find((tab) => tab.path === changedPath);
+    if (currentTab && isDirty(currentTab)) {
+      setError(`AI updated ${changedPath} on disk, but the editor has newer unsaved changes. Save or resolve the editor buffer before continuing.`);
+      return;
+    }
+    setTabs((current) => current.map((tab) => tab.path === changedPath ? { ...tab, content, savedContent: content } : tab));
+    if (activePath === changedPath && editorRef.current) {
+      const editor = editorRef.current;
+      const viewState = editor.saveViewState();
+      const model = editor.getModel();
+      if (model && model.getValue() !== content) model.setValue(content);
+      if (viewState) window.requestAnimationFrame(() => editor.restoreViewState(viewState));
+    }
+    if (change_type === "created") {
+      const parent = changedPath.includes("/") ? changedPath.slice(0, changedPath.lastIndexOf("/")) : ".";
+      const directories = ["."];
+      if (parent !== ".") {
+        let current = "";
+        for (const segment of parent.split("/")) { current = current ? `${current}/${segment}` : segment; directories.push(current); }
+      }
+      setExpanded((current) => new Set([...current, ...directories]));
+      void Promise.all(directories.map((directory) => refreshDirectory(directory)));
+    }
+  }), [activePath, refreshDirectory]);
+
   const saveTabAs = useCallback(async (tab: FileTab) => {
     try {
       const destination = await window.entropy.chooseSaveAsPath(tab.path);
@@ -292,7 +338,8 @@ export default function IDELayout() {
           setSettings(await window.entropy.getSettings());
           const saved = await window.entropy.restoreWorkspace();
           if (!saved) return;
-          setWorkspace(saved.workspace);
+          const projectId = await window.entropy.getProjectId();
+          setWorkspace({ ...saved.workspace, projectId });
           setExpanded(new Set(["."]));
           await refreshDirectory(".");
           const restoredTabs = await Promise.all(saved.openFiles.map(async (filePath) => {
@@ -558,7 +605,7 @@ export default function IDELayout() {
           {runMounted && <Suspense fallback={runOpen ? <div className="terminal-loading">Loading run output…</div> : null}><RunPanel open={runOpen} request={runRequest} onClose={() => setRunOpen(false)} /></Suspense>}
           {debugMounted && <Suspense fallback={debugOpen ? <div className="terminal-loading">Loading debugger…</div> : null}><DebugPanel open={debugOpen} request={debugRequest} breakpoints={debugRequest ? breakpoints[debugRequest.path] ?? [] : []} workspaceRoot={workspace?.path ?? ""} onFrame={revealDebugFrame} onClose={() => setDebugOpen(false)} /></Suspense>}
         </main>
-        {chatMounted && <div className="chat-panel-host" style={{ display: chatOpen ? "flex" : "none" }}><Suspense fallback={<aside className="chat-pane"><div className="pane-heading">ENTROPY AI</div></aside>}><ChatPanel /></Suspense></div>}
+        {chatMounted && sessionReady && <div className="chat-panel-host" style={{ display: chatOpen ? "flex" : "none" }}><Suspense fallback={<aside className="chat-pane"><div className="pane-heading">ENTROPY AI</div></aside>}><ChatPanel key={workspace?.projectId ?? "global"} workspacePath={workspace?.path ?? null} projectId={workspace?.projectId ?? null} approvalMode={settings.aiChangeApproval} commandApprovalMode={settings.aiCommandApproval} onAcceptProposal={acceptAIProposal} /></Suspense></div>}
       </div>
       <footer className="status-bar"><span><span className="status-dot" />{workspace?.name ?? "No workspace"}</span>{gitBranch && <span className="status-branch"><GitBranch /> {gitBranch}</span>}<span className="status-spacer" />{activeTab && <><span>{languageFor(activeTab.path)}</span><span>UTF-8</span><span>LF</span><span>Spaces: 2</span><span>Ln {cursor.line}, Col {cursor.column}</span></>}<button className={terminalOpen ? "terminal-status active" : "terminal-status"} onClick={() => { setTerminalOpen((open) => !open); setRunOpen(false); setDebugOpen(false); setTerminalMounted(true); }}><TerminalIcon /> Terminal</button>{runMounted && <button className={runOpen ? "terminal-status active" : "terminal-status"} onClick={() => { setRunOpen((open) => !open); setTerminalOpen(false); setDebugOpen(false); }}><Play /> Run</button>}{debugMounted && <button className={debugOpen ? "terminal-status active" : "terminal-status"} onClick={() => { setDebugOpen((open) => !open); setTerminalOpen(false); setRunOpen(false); }}><Bug /> Debug</button>}</footer>
     </div>

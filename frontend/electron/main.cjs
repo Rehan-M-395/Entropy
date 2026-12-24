@@ -5,10 +5,25 @@ const { spawn } = require("node:child_process");
 const { randomUUID } = require("node:crypto");
 const lsp = require("./lsp.cjs");
 const debug = require("./debug.cjs");
+const { resolveSearchCodeDirectory } = require("./searchCodePath.cjs");
+const { scanWorkspaceCode } = require("./searchCodeScanner.cjs");
+const { WorkspaceProposalStore } = require("./workspaceWriteTools.cjs");
+const { AITerminalManager } = require("./aiTerminalManager.cjs");
+const { ProjectRegistry } = require("./projectRegistry.cjs");
 
 const DEV_SERVER_URL = "http://localhost:5173";
 const windows = new Set();
 const workspaces = new Map();
+const workspaceProposals = new WorkspaceProposalStore({ fsPromises: fs });
+const projectRegistry = new ProjectRegistry({ fsPromises: fs });
+const aiTerminal = new AITerminalManager({ fsPromises: fs, onEvent: (payload) => {
+  for (const win of windows) {
+    if (!win.isDestroyed() && workspaces.get(win) === payload.workspace) {
+      const { workspace: _workspace, ...event } = payload;
+      win.webContents.send("agent:command-event", event);
+    }
+  }
+} });
 const terminalSessions = new Map();
 const runSessions = new Map();
 const ignoredSearchDirectories = new Set([".git", "node_modules", "dist", "build", "target", ".venv", "venv", "__pycache__"]);
@@ -16,6 +31,12 @@ const SEARCH_FILE_LIMIT = 5000;
 const SEARCH_RESULT_LIMIT = 1500;
 const SEARCH_SIZE_LIMIT = 5 * 1024 * 1024;
 const GIT_OUTPUT_LIMIT = 1024 * 1024;
+function boundedPositiveEnv(name, fallback, maximum) {
+  const parsed = Number.parseInt(process.env[name] || "", 10);
+  return Number.isSafeInteger(parsed) && parsed > 0 ? Math.min(parsed, maximum) : fallback;
+}
+const SEARCH_CODE_MAX_FILES = boundedPositiveEnv("ENTROPY_SEARCH_CODE_MAX_FILES", 5000, 100000);
+const SEARCH_CODE_TIME_LIMIT_MS = boundedPositiveEnv("ENTROPY_SEARCH_CODE_TIME_LIMIT_MS", 30000, 300000);
 const DEFAULT_SETTINGS = Object.freeze({
   theme: "dark",
   editorFontSize: 14,
@@ -26,6 +47,8 @@ const DEFAULT_SETTINGS = Object.freeze({
   autoSave: "off",
   autoSaveDelay: 1000,
   terminalFontSize: 13,
+  aiChangeApproval: "ask",
+  aiCommandApproval: "ask",
 });
 let settingsQueue = Promise.resolve();
 let editorSessionQueue = Promise.resolve();
@@ -91,6 +114,8 @@ function validateSettings(input, allowPartial = false) {
   if (!["off", "afterDelay", "onFocusChange", "onWindowChange"].includes(values.autoSave)) throw new Error("Invalid auto-save setting");
   if (![500, 1000, 2000, 5000].includes(values.autoSaveDelay)) throw new Error("Invalid auto-save delay");
   if (!Number.isInteger(values.terminalFontSize) || values.terminalFontSize < 10 || values.terminalFontSize > 24) throw new Error("Terminal font size must be 10–24");
+  if (!["ask", "review", "auto"].includes(values.aiChangeApproval)) throw new Error("Invalid AI file-change approval mode");
+  if (!["ask", "review", "auto"].includes(values.aiCommandApproval)) throw new Error("Invalid AI command approval mode");
   return { ...result, ...values };
 }
 
@@ -203,12 +228,12 @@ function registerWorkspaceHandler(channel, handler) {
     const win = BrowserWindow.fromWebContents(event.sender);
     const workspace = win && workspaces.get(win);
     if (!workspace) throw new Error("Open a workspace first");
-    return handler(workspace, ...args);
+    return handler(workspace, ...args, event, win);
   });
 }
 
 function assertRelativePath(relativePath) {
-  if (typeof relativePath !== "string" || relativePath.length === 0 || path.isAbsolute(relativePath)) {
+  if (typeof relativePath !== "string" || relativePath.length === 0 || path.isAbsolute(relativePath) || path.win32.isAbsolute(relativePath)) {
     throw new Error("A relative workspace path is required");
   }
   const segments = relativePath.split(/[\\/]+/);
@@ -342,6 +367,14 @@ ipcMain.handle("workspace:restore", async (event) => {
   return { workspace: { path: workspace, name: path.basename(workspace) || workspace }, openFiles, activePath };
 });
 
+ipcMain.handle("workspace:project-id", async (event) => {
+  if (!isTrustedSender(event)) throw new Error("Untrusted IPC sender");
+  const win = BrowserWindow.fromWebContents(event.sender);
+  const workspace = win && workspaces.get(win);
+  if (!workspace) throw new Error("Open a workspace first");
+  return projectRegistry.getProjectId(workspace);
+});
+
 ipcMain.handle("editor:save-session", async (event, openFiles, activePath) => {
   if (!isTrustedSender(event)) throw new Error("Untrusted IPC sender");
   const win = BrowserWindow.fromWebContents(event.sender);
@@ -398,7 +431,7 @@ registerWorkspaceHandler("workspace:list-directory", async (workspace, relativeP
 const toolExcludedDirectories = new Set([".git", "node_modules", "dist", "build", "target", ".venv", "venv", "__pycache__", ".next", "coverage"]);
 const toolSecretPattern = /(^\.env(?:\.|$)|\.pem$|\.key$|\.p12$|\.pfx$|id_rsa|id_ed25519|credentials|secrets?\.)/i;
 function assertToolPath(relativePath = ".") {
-  if (typeof relativePath !== "string" || !relativePath || path.isAbsolute(relativePath) || relativePath.split(/[\\/]+/).some((part) => part === "..")) throw new Error("Path must stay inside the open workspace");
+  if (typeof relativePath !== "string" || !relativePath || path.isAbsolute(relativePath) || path.win32.isAbsolute(relativePath) || relativePath.split(/[\\/]+/).some((part) => part === "..")) throw new Error("Path must stay inside the open workspace");
   return relativePath === "." ? "." : relativePath;
 }
 function isSecretToolPath(relativePath) { return relativePath.split(/[\\/]+/).some((part) => toolSecretPattern.test(part)); }
@@ -410,11 +443,23 @@ async function toolPath(workspace, relativePath, { allowRoot = false } = {}) {
   return resolved;
 }
 
-registerWorkspaceHandler("agent:execute-tool", async (workspace, name, args) => {
+registerWorkspaceHandler("agent:execute-tool", async (workspace, name, args, context = {}, event) => {
+  const senderEvent = context?.sender ? context : event;
+  const toolContext = context?.sender ? {} : (context || {});
   if (!args || typeof args !== "object" || Array.isArray(args)) throw new Error("Invalid tool arguments");
+  if (toolContext.projectId && await projectRegistry.getProjectId(workspace) !== toolContext.projectId) {
+    throw new Error("This chat belongs to a different workspace project");
+  }
+  if (name === "run_command") {
+    const settings = await readSettingsFile();
+    const proposal = await aiTerminal.propose(workspace, args, settings.aiCommandApproval, toolContext.conversationId);
+    return proposal;
+  }
+  if (name === "get_terminal_output") return aiTerminal.getOutput(args.process_id, workspace);
+  if (name === "stop_command") return aiTerminal.stop(args.process_id, workspace);
   const maxEntries = 300;
-  const walk = async (start, recursive, maxDepth, includeHidden, callback) => {
-    const root = await toolPath(workspace, start || ".", { allowRoot: true });
+  const walk = async (start, recursive, maxDepth, includeHidden, callback, resolvedRoot = null) => {
+    const root = resolvedRoot || await toolPath(workspace, start || ".", { allowRoot: true });
     const stat = await fs.stat(root);
     if (!stat.isDirectory()) throw new Error("Path is not a directory");
     const output = [];
@@ -453,18 +498,56 @@ registerWorkspaceHandler("agent:execute-tool", async (workspace, name, args) => 
   }
   if (name === "search_code") {
     const query = String(args.query || ""); if (!query) throw new Error("Search query is required");
-    const limit = Math.min(Math.max(Number(args.max_results) || 50, 1), 100), matches = [];
-    const needle = args.case_sensitive ? query : query.toLowerCase();
-    await walk(args.path || ".", true, 32, false, async (item, full, stat) => {
-      if (item.type !== "file" || stat.size > 1024 * 1024 || (args.file_pattern && !new RegExp(`^${String(args.file_pattern).replace(/[.+^${}()|[\\]\\]/g, "\\$&").replaceAll("*", ".*").replaceAll("?", ".")}$`).test(path.basename(item.path)))) return;
-      let text; try { text = await fs.readFile(full, "utf8"); } catch { return; }
-      if (text.includes("\u0000")) return;
-      text.split(/\r?\n/).some((line, index) => {
-        if ((args.case_sensitive ? line : line.toLowerCase()).includes(needle)) matches.push({ path: item.path, line: index + 1, text: line.slice(0, 500) });
-        return matches.length >= limit;
-      });
+    const searchRoot = await resolveSearchCodeDirectory(workspace, args.path || ".", toolPath, fs.stat);
+    return scanWorkspaceCode({
+      root: searchRoot,
+      relativeRoot: args.path || ".",
+      query,
+      caseSensitive: Boolean(args.case_sensitive),
+      filePattern: args.file_pattern,
+      maxResults: args.max_results,
+      maxFiles: SEARCH_CODE_MAX_FILES,
+      timeLimitMs: SEARCH_CODE_TIME_LIMIT_MS,
+      maxFileSize: 1024 * 1024,
+      excludedDirectories: toolExcludedDirectories,
+      isSecretPath: isSecretToolPath,
+      resolveDirectory: (relativePath) => toolPath(workspace, relativePath),
+      fsPromises: fs,
     });
-    return { matches, truncated: matches.length >= limit };
+  }
+  if (name === "create_file") {
+    const proposal = await workspaceProposals.proposeCreate(workspace, args.path, args.content, {
+      assertRelativePath,
+      isSecretPath: isSecretToolPath,
+      fsPromises: fs,
+      conversationId: toolContext.conversationId,
+    });
+    const currentSettings = await readSettingsFile();
+    if (currentSettings.aiChangeApproval === "auto") {
+      try {
+        const applied = await workspaceProposals.accept(proposal.proposal_id, workspace, { assertRelativePath, isSecretPath: isSecretToolPath });
+        senderEvent.sender.send("workspace:proposal-applied", { path: applied.path, change_type: applied.change_type, content: applied.proposed_content });
+        return applied;
+      } catch (error) { return { ...proposal, status: "failed", error: error.message }; }
+    }
+    return proposal;
+  }
+  if (name === "edit_file") {
+    const proposal = await workspaceProposals.proposeEdit(workspace, args.path, args.content, {
+      assertRelativePath,
+      isSecretPath: isSecretToolPath,
+      fsPromises: fs,
+      conversationId: toolContext.conversationId,
+    });
+    const currentSettings = await readSettingsFile();
+    if (currentSettings.aiChangeApproval === "auto") {
+      try {
+        const applied = await workspaceProposals.accept(proposal.proposal_id, workspace, { assertRelativePath, isSecretPath: isSecretToolPath });
+        senderEvent.sender.send("workspace:proposal-applied", { path: applied.path, change_type: applied.change_type, content: applied.proposed_content });
+        return applied;
+      } catch (error) { return { ...proposal, status: "failed", error: error.message }; }
+    }
+    return proposal;
   }
   if (name === "read_file") {
     const rel = assertToolPath(args.path); const full = await toolPath(workspace, rel);
@@ -482,12 +565,52 @@ registerWorkspaceHandler("agent:execute-tool", async (workspace, name, args) => 
   throw new Error("Unknown local tool");
 });
 
+registerWorkspaceHandler("agent:command:accept", async (workspace, proposalId) => aiTerminal.accept(proposalId, workspace));
+registerWorkspaceHandler("agent:command:reject", async (workspace, proposalId) => aiTerminal.reject(proposalId, workspace));
+registerWorkspaceHandler("agent:command:list", async (workspace) => aiTerminal.list(workspace));
+registerWorkspaceHandler("agent:command:input", async (workspace, processId, value) => aiTerminal.input(processId, workspace, value));
+registerWorkspaceHandler("agent:command:stop", async (workspace, processId) => aiTerminal.stop(processId, workspace));
+
+ipcMain.handle("agent:proposal:list", async (event) => {
+  if (!isTrustedSender(event)) throw new Error("Untrusted IPC sender");
+  const win = BrowserWindow.fromWebContents(event.sender);
+  const workspace = win && workspaces.get(win);
+  if (!workspace) return [];
+  return workspaceProposals.list(workspace);
+});
+
+ipcMain.handle("agent:proposal:accept", async (event, proposalId) => {
+  if (!isTrustedSender(event)) throw new Error("Untrusted IPC sender");
+  const win = BrowserWindow.fromWebContents(event.sender);
+  const workspace = win && workspaces.get(win);
+  if (!workspace) throw new Error("Open a workspace first");
+  const proposal = await workspaceProposals.accept(proposalId, workspace, { assertRelativePath, isSecretPath: isSecretToolPath });
+  win.webContents.send("workspace:proposal-applied", { path: proposal.path, change_type: proposal.change_type, content: proposal.proposed_content });
+  return proposal;
+});
+
+ipcMain.handle("agent:proposal:reject", async (event, proposalId) => {
+  if (!isTrustedSender(event)) throw new Error("Untrusted IPC sender");
+  const win = BrowserWindow.fromWebContents(event.sender);
+  const workspace = win && workspaces.get(win);
+  if (!workspace) throw new Error("Open a workspace first");
+  return workspaceProposals.reject(proposalId, workspace);
+});
+
+ipcMain.handle("agent:proposal:conflict", async (event, proposalId, message) => {
+  if (!isTrustedSender(event)) throw new Error("Untrusted IPC sender");
+  const win = BrowserWindow.fromWebContents(event.sender);
+  const workspace = win && workspaces.get(win);
+  if (!workspace) throw new Error("Open a workspace first");
+  return workspaceProposals.markConflict(proposalId, workspace, String(message || "Unsaved editor changes need to be resolved first"));
+});
+
 ipcMain.on("agent:tool-log", (event, payload) => {
   if (!isTrustedSender(event) || !payload || typeof payload !== "object") return;
   const allowedEvents = new Set(["round_start", "tool_start", "tool_complete", "round_complete"]);
   if (!allowedEvents.has(payload.event) || typeof payload.round !== "number") return;
   const redacted = (value, key = "") => {
-    if (/password|secret|token|credential|private.?key|api.?key/i.test(key)) return "[REDACTED]";
+    if (/password|secret|token|credential|private.?key|api.?key|^content$|^command$/i.test(key)) return "[REDACTED]";
     if (typeof value === "string") return /(^|[/\\])\.env(?:\.|$)|\.pem$|\.key$|id_rsa|id_ed25519|credentials/i.test(value) ? "[REDACTED]" : value;
     if (Array.isArray(value)) return value.map((item) => redacted(item));
     if (value && typeof value === "object") return Object.fromEntries(Object.entries(value).map(([childKey, child]) => [childKey, redacted(child, childKey)]));
@@ -995,6 +1118,8 @@ function createWindow() {
 
   windows.add(win);
   win.on("closed", () => {
+    const openWorkspace = workspaces.get(win);
+    if (openWorkspace) aiTerminal.stopWorkspace(openWorkspace);
     lsp.stop(win);
     debug.stopWindow(win);
     windows.delete(win);
@@ -1035,7 +1160,13 @@ function createWindow() {
   else void win.loadURL(DEV_SERVER_URL);
 }
 
-app.whenReady().then(() => {
+app.whenReady().then(async () => {
+  try { await projectRegistry.load(path.join(app.getPath("userData"), "workspace-projects.json")); }
+  catch (error) { console.error(`entropy.project event=registry_load_failed error=${error.name}`); }
+  try { await workspaceProposals.load(path.join(app.getPath("userData"), "ai-file-proposals.json")); }
+  catch (error) { console.error(`entropy.tools event=proposal_store_load_failed error=${error.name}`); }
+  try { await aiTerminal.load(path.join(app.getPath("userData"), "ai-command-proposals.json")); }
+  catch (error) { console.error(`entropy.tools event=command_proposal_store_load_failed error=${error.name}`); }
   createWindow();
   app.on("activate", () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
@@ -1047,6 +1178,7 @@ app.on("window-all-closed", () => {
 });
 
 app.on("before-quit", () => {
+  aiTerminal.shutdown();
   for (const win of windows) debug.stopWindow(win);
   for (const { child } of terminalSessions.values()) {
     if (process.platform === "win32") child.kill("SIGTERM");

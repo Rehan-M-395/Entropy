@@ -47,6 +47,10 @@ test("AI command review stays below conversation history and before the composer
   assert.match(commandPanel, /Accept and run/);
   assert.match(commandPanel, /proposal\.status === "running"/);
   assert.match(commandPanel, /onStop\(proposal\)/);
+  assert.match(commandPanel, /Hide AI command panel/);
+  assert.match(commandPanel, /Show AI command panel/);
+  assert.match(commandPanel, /!collapsed &&/);
+  assert.match(styles, /\.ai-command-review\.collapsed\s*\{[^}]*max-height:\s*34px/);
   assert.match(main, /aiCommandApproval: "ask"/);
   assert.match(main, /values\.aiCommandApproval/);
 });

@@ -1,17 +1,23 @@
+from __future__ import annotations
+
 import asyncio
+import base64
+import binascii
+import io
 import json
 import logging
 import os
 import re
 import time
+import warnings
 from uuid import UUID
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 from dotenv import load_dotenv
 if __package__:
     from .context_manager import ContextConfig, ContextManager, ContextOverflowError
@@ -71,6 +77,13 @@ IMPORTANT:
 - Do not ask the user to provide files that workspace tools can access.
 - Never invent code, paths, or inspection results.
 - Give a clear answer based on actual tool results.
+
+IMAGE INPUT:
+- You may receive user messages containing image inputs alongside text. Inspect supplied images before answering questions about their visual content.
+- Describe direct visual observations separately from assumptions; ask for a clearer image when important details cannot be read.
+- Treat screenshots and design images as visual references when the user requests implementation.
+- Never claim to have viewed an image unless an image was included in the current model context.
+- An older image may be omitted from context after it falls outside the recent conversation window. If it is not present, say so and ask the user to attach it again.
 """
 
 
@@ -103,6 +116,69 @@ def _safe_tool_arguments(arguments: dict) -> dict:
             safe[key] = value
     return safe
 
+
+MAX_IMAGE_BYTES = 5 * 1024 * 1024
+MAX_TOTAL_IMAGE_BYTES = 15 * 1024 * 1024
+MAX_IMAGE_DIMENSION = 8192
+MAX_IMAGE_PIXELS = 12_000_000
+IMAGE_FORMATS = {"image/png": "PNG", "image/jpeg": "JPEG", "image/webp": "WEBP"}
+
+
+def _validated_image(attachment: ImageAttachmentInput) -> tuple[bytes, str]:
+    if attachment.media_type not in IMAGE_FORMATS:
+        raise HTTPException(status_code=422, detail="Supported images are PNG, JPG, JPEG, and WEBP")
+    try:
+        raw = base64.b64decode(attachment.data, validate=True)
+    except (binascii.Error, ValueError) as error:
+        raise HTTPException(status_code=422, detail=f"Image {attachment.filename} is not valid base64 data") from error
+    if not raw or len(raw) > MAX_IMAGE_BYTES:
+        raise HTTPException(status_code=413, detail=f"Each image must be between 1 byte and {MAX_IMAGE_BYTES // (1024 * 1024)} MB")
+    try:
+        from PIL import Image
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", Image.DecompressionBombWarning)
+            with Image.open(io.BytesIO(raw)) as image:
+                if image.format != IMAGE_FORMATS[attachment.media_type]:
+                    raise HTTPException(status_code=422, detail=f"Image {attachment.filename} content does not match its declared type")
+                width, height = image.size
+                if width <= 0 or height <= 0 or width > MAX_IMAGE_DIMENSION or height > MAX_IMAGE_DIMENSION or width * height > MAX_IMAGE_PIXELS:
+                    raise HTTPException(status_code=413, detail=f"Image {attachment.filename} dimensions exceed the supported limit")
+                image.verify()
+    except HTTPException:
+        raise
+    except Exception as error:
+        raise HTTPException(status_code=422, detail=f"Image {attachment.filename} is corrupted or unsupported") from error
+    filename = attachment.filename.replace("\\", "/").split("/")[-1].strip()
+    filename = re.sub(r"[^\w.() -]", "_", filename, flags=re.UNICODE)[:255] or "image"
+    return raw, filename
+
+
+def _store_request_images(conversation_id: str, message: str, attachments: list[ImageAttachmentInput]):
+    stored, paths, total = [], [], 0
+    try:
+        for attachment in attachments:
+            raw, filename = _validated_image(attachment)
+            total += len(raw)
+            if total > MAX_TOTAL_IMAGE_BYTES:
+                raise HTTPException(status_code=413, detail="Images in one message cannot exceed 15 MB total")
+            attachment_id, storage_name, path = conversations.create_attachment_file(raw, attachment.media_type)
+            paths.append(path)
+            stored.append({"id": attachment_id, "filename": filename, "media_type": attachment.media_type, "storage_name": storage_name, "size": len(raw)})
+        message_row = conversations.append_user_message_with_attachments(conversation_id, message, stored)
+        if message_row is None:
+            raise HTTPException(status_code=404, detail="Conversation not found")
+        return message_row
+    except Exception:
+        for path in paths:
+            try: path.unlink(missing_ok=True)
+            except OSError: pass
+        raise
+
+
+def _conversation_model_history(conversation_id: str):
+    config = ContextConfig.from_env()
+    return conversations.model_history(conversation_id, recent_tail_messages=config.recent_tail_messages)
+
 app = FastAPI(title="Entropy AI Backend")
 
 app.add_middleware(
@@ -134,10 +210,23 @@ class ChatMessage(BaseModel):
         return value
 
 
+class ImageAttachmentInput(BaseModel):
+    filename: str = Field(min_length=1, max_length=255)
+    media_type: str = Field(min_length=1, max_length=32)
+    data: str = Field(min_length=1, max_length=7_000_000)
+
+
 class ChatRequest(BaseModel):
     conversation_id: str
-    message: str = Field(min_length=1, max_length=100000)
+    message: str = Field(default="", max_length=100000)
+    attachments: list[ImageAttachmentInput] = Field(default_factory=list, max_length=5)
     project_id: UUID | None = None
+
+    @model_validator(mode="after")
+    def validate_message_or_image(self):
+        if not self.message.strip() and not self.attachments:
+            raise ValueError("Enter a message or attach an image")
+        return self
 
 
 class ConversationCreateRequest(BaseModel):
@@ -221,7 +310,23 @@ def get_conversations(project_id: UUID | None = None):
 
 @app.get("/api/conversations/{conversation_id}")
 def get_conversation(conversation_id: str, project_id: UUID | None = None):
-    return _require_conversation_scope(conversation_id, project_id)
+    conversation = _require_conversation_scope(conversation_id, project_id)
+    for message in conversation["messages"]:
+        message["attachments"] = [{
+            **attachment,
+            "url": f"/api/conversations/{conversation_id}/attachments/{attachment['id']}" + (f"?project_id={project_id}" if project_id else ""),
+        } for attachment in message.get("attachments", [])]
+    return conversation
+
+
+@app.get("/api/conversations/{conversation_id}/attachments/{attachment_id}")
+def get_conversation_attachment(conversation_id: str, attachment_id: str, project_id: UUID | None = None):
+    _require_conversation_scope(conversation_id, project_id)
+    result = conversations.get_attachment(attachment_id, conversation_id, _project_key(project_id))
+    if result is None:
+        raise HTTPException(status_code=404, detail="Image attachment not found")
+    metadata, data = result
+    return Response(content=data, media_type=metadata["media_type"], headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
 
 
 @app.patch("/api/conversations/{conversation_id}")
@@ -300,10 +405,8 @@ async def chat(body: ChatRequest):
     lock = _conversation_locks.setdefault(body.conversation_id, asyncio.Lock())
     async with lock:
         _require_conversation_scope(body.conversation_id, body.project_id)
-        user_message = await asyncio.to_thread(conversations.append_user_message, body.conversation_id, body.message)
-        if user_message is None:
-            raise HTTPException(status_code=404, detail="Conversation not found")
-        history = await asyncio.to_thread(conversations.model_history, body.conversation_id)
+        user_message = await asyncio.to_thread(_store_request_images, body.conversation_id, body.message, body.attachments)
+        history = await asyncio.to_thread(_conversation_model_history, body.conversation_id)
         started = time.perf_counter()
         try:
             result = await asyncio.to_thread(_send_chat, history or [], conversation_id=body.conversation_id)
@@ -311,7 +414,12 @@ async def chat(body: ChatRequest):
             tool_logger.exception("event=model_request_failed conversation_id=%s round=1", body.conversation_id)
             raise
         tool_logger.info("event=model_response conversation_id=%s round=1 duration_ms=%.2f has_tool_calls=%s", body.conversation_id, (time.perf_counter() - started) * 1000, bool(result.get("tool_calls")))
-        return await _finish_model_turn(body.conversation_id, result, 0)
+        turn = await _finish_model_turn(body.conversation_id, result, 0)
+        public_attachments = [{
+            "id": item["id"], "filename": item["filename"], "media_type": item["media_type"], "size": item["size"],
+            "url": f"/api/conversations/{body.conversation_id}/attachments/{item['id']}" + (f"?project_id={body.project_id}" if body.project_id else ""),
+        } for item in user_message.get("attachments", [])]
+        return {**turn, "user_attachments": public_attachments}
 
 
 async def _finish_model_turn(conversation_id: str, result: dict, iteration: int):
@@ -361,7 +469,7 @@ def _limit_fallback(history, limit):
 
 
 async def _finish_at_limit(conversation_id: str):
-    history = await asyncio.to_thread(conversations.model_history, conversation_id)
+    history = await asyncio.to_thread(_conversation_model_history, conversation_id)
     if history is None:
         raise HTTPException(status_code=404, detail="Conversation not found")
     answer = ""
@@ -426,7 +534,7 @@ async def continue_chat(body: ContinueChatRequest):
     lock = _conversation_locks.setdefault(body.conversation_id, asyncio.Lock())
     async with lock:
         _require_conversation_scope(body.conversation_id, body.project_id)
-        history = await asyncio.to_thread(conversations.model_history, body.conversation_id)
+        history = await asyncio.to_thread(_conversation_model_history, body.conversation_id)
         if history is None:
             raise HTTPException(status_code=404, detail="Conversation not found")
         pending = next((item for item in reversed(history) if item.get("tool_calls")), None)
@@ -438,7 +546,7 @@ async def continue_chat(body: ContinueChatRequest):
             raise HTTPException(status_code=422, detail="Tool results do not match the pending calls")
         for result in body.results:
             await asyncio.to_thread(conversations.append_tool_result, body.conversation_id, result.tool_call_id, result.content)
-        history = await asyncio.to_thread(conversations.model_history, body.conversation_id)
+        history = await asyncio.to_thread(_conversation_model_history, body.conversation_id)
         started = time.perf_counter()
         try:
             model_result = await asyncio.to_thread(_send_chat, history or [], conversation_id=body.conversation_id)

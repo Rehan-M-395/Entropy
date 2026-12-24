@@ -100,6 +100,29 @@ class ContextManagerTests(unittest.TestCase):
         self.assertLessEqual(prepared.input_tokens, prepared.input_budget)
         self.assertFalse(prepared.summarized)
 
+    def test_recent_multimodal_user_message_preserves_image_blocks(self):
+        image_blocks = [
+            {"type": "text", "text": "What is in this image?"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,synthetic-image"}},
+        ]
+        prepared = ContextManager(FakeTokenizer(), FakeSummarizer(), config(input_target=3200), [], SYSTEM_PROMPT).prepare([
+            {"role": "user", "content": image_blocks},
+        ])
+        self.assertEqual(prepared.messages[1]["content"], image_blocks)
+
+    def test_old_images_are_marked_and_not_forwarded_again(self):
+        old_image = "data:image/png;base64,private-image-payload"
+        history = [
+            {"role": "user", "content": [{"type": "text", "text": "Describe this"}, {"type": "image_url", "image_url": {"url": old_image}}]},
+            {"role": "assistant", "content": "It is a red square."},
+            {"role": "user", "content": "Now explain the previous answer."},
+        ]
+        prepared = ContextManager(FakeTokenizer(), FakeSummarizer(), config(input_target=3200), [], SYSTEM_PROMPT).prepare(history)
+        rendered = json.dumps(prepared.messages, ensure_ascii=False)
+        self.assertNotIn(old_image, rendered)
+        self.assertIn("visual content is not present", rendered)
+        self.assertEqual(history[0]["content"][1]["image_url"]["url"], old_image)
+
     def test_older_history_is_summarized_and_recent_messages_stay_intact(self):
         history = [
             {"role": "user", "content": "old objective " * 45},
@@ -107,7 +130,7 @@ class ContextManagerTests(unittest.TestCase):
             {"role": "user", "content": "Current request: inspect backend/main.py"},
         ]
         summarizer = FakeSummarizer()
-        prepared = ContextManager(FakeTokenizer(), summarizer, config(input_target=1000), [], SYSTEM_PROMPT).prepare(history)
+        prepared = ContextManager(FakeTokenizer(), summarizer, config(input_target=1100), [], SYSTEM_PROMPT).prepare(history)
         self.assertGreater(prepared.original_input_tokens, prepared.input_budget)
         self.assertTrue(prepared.summarized)
         self.assertIn("Current request: inspect backend/main.py", [message["content"] for message in prepared.messages])
@@ -148,7 +171,7 @@ class ContextManagerTests(unittest.TestCase):
     def test_very_large_current_user_request_is_chunk_summarized_without_db_mutation(self):
         original = "Analyze this provided source document carefully. " + "architecture implementation details " * 200
         history = [{"role": "user", "content": original}]
-        prepared = ContextManager(FakeTokenizer(), FakeSummarizer(), config(input_target=1100), [], SYSTEM_PROMPT).prepare(history)
+        prepared = ContextManager(FakeTokenizer(), FakeSummarizer(), config(input_target=1200), [], SYSTEM_PROMPT).prepare(history)
         self.assertTrue(prepared.summarized)
         self.assertNotEqual(prepared.messages[-1]["content"], original)
         self.assertIn("original user request/document was too large", prepared.messages[-1]["content"].lower())

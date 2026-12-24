@@ -1,12 +1,27 @@
 import { RequestToolCache } from "../services/requestToolCache";
-import { useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
-import { Bot, Check, Clipboard, LoaderCircle, MessageSquarePlus, Send, Pencil, Trash2 } from "lucide-react";
-import { chatApi, type ChatMessage, type Conversation } from "../services/chatApi";
+import { useCallback, useEffect, useRef, useState, type ClipboardEvent, type DragEvent, type FormEvent, type KeyboardEvent, type ReactNode } from "react";
+import { Bot, Check, Clipboard, ImagePlus, LoaderCircle, MessageSquarePlus, Send, Pencil, Trash2, X } from "lucide-react";
+import { chatApi, type ChatAttachment, type ChatMessage, type Conversation } from "../services/chatApi";
+import { clipboardImageFiles, detectImageType, droppedImageFiles, imageFileProblem, imageFingerprint, IMAGE_MAX_BYTES, IMAGE_MAX_COUNT, IMAGE_TYPES } from "../services/imageInput.mjs";
 import WorkspaceChangeReview from "./WorkspaceChangeReview";
 import CommandReviewPanel from "./CommandReviewPanel";
 import type { AICommandProposal, WorkspaceChangeProposal } from "../types/electron";
 
-type Message = Pick<ChatMessage, "role" | "content">;
+type Message = Pick<ChatMessage, "role" | "content"> & { id?: string; attachments?: ChatAttachment[] };
+type PendingImage = { id: string; file: File; mediaType: string; url: string };
+function fileToBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error(`Could not read ${file.name}`));
+    reader.onload = () => {
+      const value = String(reader.result || "");
+      const comma = value.indexOf(",");
+      if (comma < 0) reject(new Error(`Could not encode ${file.name}`));
+      else resolve(value.slice(comma + 1));
+    };
+    reader.readAsDataURL(file);
+  });
+}
 type ApprovalMode = "ask" | "review" | "auto";
 type ToolDecision = (content: string) => void;
 type CommandApprovalMode = "ask" | "review" | "auto";
@@ -120,6 +135,7 @@ export default function ChatPanel({ approvalMode, commandApprovalMode, workspace
   const [conversationId, setConversationId] = useState<string | null>(null);
   const [listLoading, setListLoading] = useState(true);
   const [prompt, setPrompt] = useState("");
+  const [pendingImages, setPendingImages] = useState<PendingImage[]>([]);
   const [loading, setLoading] = useState(false);
   const [toolActivity, setToolActivity] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -129,6 +145,10 @@ export default function ChatPanel({ approvalMode, commandApprovalMode, workspace
   const [busyCommandIds, setBusyCommandIds] = useState<Set<string>>(new Set());
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
+  const imageInputRef = useRef<HTMLInputElement>(null);
+  const pendingImageUrlsRef = useRef<string[]>([]);
+  useEffect(() => { pendingImageUrlsRef.current = pendingImages.map((image) => image.url); }, [pendingImages]);
+  useEffect(() => () => pendingImageUrlsRef.current.forEach((url) => URL.revokeObjectURL(url)), []);
   const requestRef = useRef<AbortController | null>(null);
   const proposalWaiters = useRef(new Map<string, ToolDecision>());
   const commandWaiters = useRef(new Map<string, ToolDecision>());
@@ -216,21 +236,70 @@ export default function ChatPanel({ approvalMode, commandApprovalMode, workspace
     catch (reason) { setError(reason instanceof Error ? reason.message : "Could not delete conversation."); }
   };
 
+  const addImages = async (files: FileList | File[]) => {
+    const incoming = Array.from(files);
+    if (!incoming.length) return;
+    const accepted: PendingImage[] = [];
+    const seen = new Set(pendingImages.map((item) => imageFingerprint(item.file)));
+    const failures: string[] = [];
+    for (const file of incoming) {
+      const fingerprint = imageFingerprint(file);
+      const totalBytes = pendingImages.reduce((total, item) => total + item.file.size, 0) + accepted.reduce((total, item) => total + item.file.size, 0);
+      const problem = imageFileProblem(file, { count: pendingImages.length + accepted.length, totalBytes, duplicate: seen.has(fingerprint) });
+      if (problem) { failures.push(problem); continue; }
+      try {
+        const mediaType = await detectImageType(file);
+        if (!IMAGE_TYPES.has(mediaType)) { failures.push(`${file.name} is not a PNG, JPG, JPEG, or WEBP image.`); continue; }
+        const bitmap = await createImageBitmap(file);
+        const validDimensions = bitmap.width <= 8192 && bitmap.height <= 8192 && bitmap.width * bitmap.height <= 12_000_000;
+        bitmap.close();
+        if (!validDimensions) { failures.push(`${file.name} dimensions exceed the supported limit.`); continue; }
+        accepted.push({ id: crypto.randomUUID(), file, mediaType, url: URL.createObjectURL(file) });
+        seen.add(fingerprint);
+      } catch { failures.push(`${file.name} is corrupted or cannot be previewed.`); }
+    }
+    if (accepted.length) setPendingImages((current) => [...current, ...accepted]);
+    setError(failures.length ? failures.join(" ") : null);
+  };
+  const removePendingImage = (id: string) => setPendingImages((current) => {
+    const removed = current.find((item) => item.id === id);
+    if (removed) URL.revokeObjectURL(removed.url);
+    return current.filter((item) => item.id !== id);
+  });
+  const onPasteImages = (event: ClipboardEvent<HTMLTextAreaElement>) => {
+    const files = clipboardImageFiles(event.clipboardData.items);
+    if (files.length) { event.preventDefault(); void addImages(files); }
+  };
+  const onDropImages = (event: DragEvent<HTMLElement>) => {
+    if (!Array.from(event.dataTransfer.types).includes("Files")) return;
+    event.preventDefault();
+    void addImages(droppedImageFiles(event.dataTransfer.files));
+  };
+
   const send = async (event?: FormEvent) => {
     event?.preventDefault();
     const content = prompt.trim();
-    if (!content || loading || listLoading) return;
+    const images = [...pendingImages];
+    if ((!content && !images.length) || loading || listLoading) return;
     const controller = new AbortController(); requestRef.current = controller;
     let activeConversationId = conversationId;
     if (!activeConversationId) {
       try { const created = await chatApi.create(projectId); activeConversationId = created.id; setConversationId(created.id); }
       catch (reason) { setError(reason instanceof Error ? reason.message : "Could not create a conversation."); setLoading(false); return; }
     }
-    setMessages((current) => [...current, { role: "user", content }]);
-    setPrompt(""); setError(null); setLoading(true);
+    const localMessageId = crypto.randomUUID();
+    setMessages((current) => [...current, { id: localMessageId, role: "user", content, attachments: images.map((image) => ({ id: image.id, filename: image.file.name, media_type: image.mediaType, size: image.file.size, url: image.url })) }]);
+    setError(null); setLoading(true);
     try {
       const toolCache = new RequestToolCache();
-      let payload = await chatApi.send(activeConversationId, content, projectId, controller.signal);
+      const requestImages = await Promise.all(images.map(async (image) => ({ filename: image.file.name, media_type: image.mediaType, data: await fileToBase64(image.file) })));
+      let payload = await chatApi.send(activeConversationId, content, projectId, controller.signal, requestImages);
+      if (payload.user_attachments) {
+        setMessages((current) => current.map((message) => message.id === localMessageId ? { ...message, attachments: payload.user_attachments } : message));
+        images.forEach((image) => URL.revokeObjectURL(image.url));
+        setPendingImages((current) => current.filter((image) => !images.some((sent) => sent.id === image.id)));
+      }
+      setPrompt("");
       while (payload.status === "tool_calls") {
         const roundStarted = performance.now();
         const round = payload.iteration;
@@ -280,7 +349,11 @@ export default function ChatPanel({ approvalMode, commandApprovalMode, workspace
       setToolActivity(null);
       setMessages((current) => [...current, { role: "assistant", content: payload.content }]);
       await refreshConversations();
-    } catch (reason) { if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : "Could not reach Entropy AI."); }
+    } catch (reason) {
+      setMessages((current) => current.filter((message) => message.id !== localMessageId));
+      setPrompt(content);
+      if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : "Could not reach Entropy AI.");
+    }
     finally { if (requestRef.current === controller) { requestRef.current = null; setToolActivity(null); setLoading(false); inputRef.current?.focus(); } }
   };
   const setProposalStatus = (proposalId: string, status: WorkspaceChangeProposal["status"]) => {
@@ -380,18 +453,22 @@ export default function ChatPanel({ approvalMode, commandApprovalMode, workspace
   };
   const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => { if (event.key === "Enter" && !event.shiftKey) { event.preventDefault(); void send(); } };
 
-  return <aside className="chat-pane">
+  return <aside className="chat-pane" onDragOver={(event) => { if (Array.from(event.dataTransfer.types).includes("Files")) event.preventDefault(); }} onDrop={onDropImages}>
     <header className="chat-header"><div><span className="chat-brand-icon"><Bot /></span><div><strong>Entropy AI</strong><small>Qwen coding assistant</small></div></div><button title="New chat" aria-label="New chat" disabled={loading} onClick={() => void newChat()}><MessageSquarePlus /></button></header>
     <nav className="chat-history" aria-label="Conversation history"><div className="chat-history-heading">RECENT CHATS</div>{listLoading ? <div className="chat-history-empty">Loading conversations…</div> : conversations.length ? conversations.map((conversation) => <div className={`chat-history-row ${conversation.id === conversationId ? "selected" : ""}`} key={conversation.id}><button className="chat-history-title" title={conversation.title} disabled={loading} onClick={() => void selectConversation(conversation.id)}>{conversation.title}</button><button title="Rename conversation" disabled={loading} onClick={() => void renameConversation(conversation)}><Pencil /></button><button title="Delete conversation" disabled={loading} onClick={() => void deleteConversation(conversation)}><Trash2 /></button></div>) : <div className="chat-history-empty">No saved conversations</div>}</nav>
     <div className="chat-messages" ref={scrollRef} aria-live="polite">
       {!messages.length && <div className="chat-empty"><span><Bot /></span><h2>How can I help?</h2><p>Ask a question to start a conversation.</p></div>}
-      {messages.map((message, index) => <article key={index} className={`chat-message ${message.role}`}><div className="chat-avatar">{message.role === "assistant" ? <Bot /> : "You"}</div><div className="chat-bubble">{message.role === "assistant" ? <Markdown content={message.content} /> : <p>{message.content}</p>}</div></article>)}
+      {messages.map((message, index) => <article key={message.id ?? index} className={`chat-message ${message.role}`}><div className="chat-avatar">{message.role === "assistant" ? <Bot /> : "You"}</div><div className="chat-bubble">{message.role === "assistant" ? <Markdown content={message.content} /> : <>{message.content && <p>{message.content}</p>}{Boolean(message.attachments?.length) && <div className="chat-image-grid">{message.attachments?.map((attachment) => <img key={attachment.id} src={attachment.url} alt={attachment.filename} title={`${attachment.filename} · ${(attachment.size / (1024 * 1024)).toFixed(2)} MB`} />)}</div>}</>}</div></article>)}
       {loading && <article className="chat-message assistant"><div className="chat-avatar"><Bot /></div><div className="chat-bubble chat-thinking"><LoaderCircle /> {toolActivity || "Entropy AI is thinking…"}</div></article>}
       {error && <div className="chat-error" role="alert">{error}</div>}
     </div>
     <WorkspaceChangeReview proposals={proposals} busyIds={busyProposalIds} locked={loading && approvalMode === "review"} onAccept={(proposal) => void acceptProposal(proposal)} onReject={(proposal) => void rejectProposal(proposal)} onAcceptAll={() => void acceptAll()} />
     <CommandReviewPanel proposals={commandProposals} busyIds={busyCommandIds} locked={loading && commandApprovalMode === "review"} onAccept={(proposal) => void acceptCommand(proposal)} onReject={(proposal) => void rejectCommand(proposal)} onStop={(proposal) => void stopCommand(proposal)} onInput={(proposal, value) => void sendCommandInput(proposal, value)} />
-    <form className="chat-composer" onSubmit={(event) => void send(event)}><textarea ref={inputRef} value={prompt} onChange={(event) => setPrompt(event.target.value)} onKeyDown={onKeyDown} placeholder="Message Entropy AI…" rows={3} disabled={loading} aria-label="Message Entropy AI" /><div><button type="button" className="chat-pending-count" onClick={focusProposalPanel} aria-label={`${pendingProposalCount} pending AI file changes`}>{pendingProposalCount} pending {pendingProposalCount === 1 ? "change" : "changes"}</button><span>Enter to send · Shift+Enter for newline</span><button type="submit" disabled={!prompt.trim() || loading} title="Send message"><Send /></button></div></form>
+    <form className="chat-composer" onSubmit={(event) => void send(event)}>
+      {pendingImages.length > 0 && <div className="chat-image-attachments" aria-label="Attached images">{pendingImages.map((image) => <div className="chat-image-attachment" key={image.id}><img src={image.url} alt={`Preview of ${image.file.name}`} /><span title={image.file.name}>{image.file.name}<small>{(image.file.size / (1024 * 1024)).toFixed(2)} MB</small></span><button type="button" onClick={() => removePendingImage(image.id)} aria-label={`Remove ${image.file.name}`} title="Remove image"><X /></button></div>)}</div>}
+      <textarea ref={inputRef} value={prompt} onChange={(event) => setPrompt(event.target.value)} onPaste={onPasteImages} onKeyDown={onKeyDown} placeholder="Message Entropy AI…" rows={3} disabled={loading} aria-label="Message Entropy AI" />
+      <div className="chat-composer-actions"><input ref={imageInputRef} className="chat-image-file-input" type="file" accept="image/png,image/jpeg,image/webp" multiple onChange={(event) => { if (event.target.files) void addImages(event.target.files); event.target.value = ""; }} /><button type="button" className="chat-attach-image" onClick={() => imageInputRef.current?.click()} disabled={loading} title="Attach images (PNG, JPG, WEBP)"><ImagePlus /></button><small>PNG · JPG · WEBP · up to {IMAGE_MAX_COUNT} images, {IMAGE_MAX_BYTES / (1024 * 1024)} MB each</small><button type="button" className="chat-pending-count" onClick={focusProposalPanel} aria-label={`${pendingProposalCount} pending AI file changes`}>{pendingProposalCount} pending {pendingProposalCount === 1 ? "change" : "changes"}</button><span>Enter to send · Shift+Enter for newline</span><button type="submit" disabled={(!prompt.trim() && !pendingImages.length) || loading} title="Send message"><Send /></button></div>
+    </form>
   </aside>;
 }
 

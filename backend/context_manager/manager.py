@@ -116,6 +116,28 @@ class ContextManager:
             system += "\n\nConversation context summary (older history; original remains stored):\n" + summary
         return [{"role": "system", "content": system}, *(dict(message) for message in history if message.get("role") != "system")]
 
+    @staticmethod
+    def _summary_safe_message(message):
+        """Keep text from archived multimodal turns without forwarding image bytes to a text summarizer."""
+        content = message.get("content")
+        if not isinstance(content, list):
+            return dict(message)
+        text_parts = []
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str):
+                text_parts.append(block["text"])
+            elif isinstance(block, dict) and block.get("type") in {"image_url", "input_image"}:
+                text_parts.append("[An image was attached to this older message; its visual content is not present in this summary.]")
+        return {**message, "content": "\n".join(text_parts)}
+
+    @staticmethod
+    def _plain_text(content):
+        if isinstance(content, str):
+            return content
+        if isinstance(content, list):
+            return "\n".join(block.get("text", "") for block in content if isinstance(block, dict) and block.get("type") == "text" and isinstance(block.get("text"), str))
+        return ""
+
     def _count(self, messages):
         try:
             return self._timed("token_count", self.tokenizer.count_request, messages, tools=self.tools)
@@ -299,7 +321,7 @@ class ContextManager:
         # Tool IDs and assistant call messages are never changed.
         calls = {call.get("id"): call.get("function", {})
                  for message in active for call in message.get("tool_calls", [])}
-        user = next((m.get("content") or "" for m in reversed(active) if m.get("role") == "user"), "")
+        user = next((self._plain_text(m.get("content")) for m in reversed(active) if m.get("role") == "user"), "")
         focus = user[:1000]
         pending, originals, pieces_by_index = [], {}, {}
         deterministic = 0
@@ -375,6 +397,8 @@ class ContextManager:
     def _prepare(self, history):
         input_budget = self.config.input_budget
         messages_before = len(history)
+        archive_boundary = self._archive_boundary(history)
+        history = [self._summary_safe_message(item) if index < archive_boundary else dict(item) for index, item in enumerate(history)]
         try:
             full_messages = self._model_messages(history)
             original_tokens = self._count(full_messages)
@@ -386,7 +410,7 @@ class ContextManager:
             return self._timed("final_preparation", PreparedContext, full_messages, original_tokens, input_budget, messages_before, messages_before, False, 0, original_tokens)
 
         boundary = self._timed("history_selection", self._archive_boundary, history)
-        archived, active = history[:boundary], [dict(item) for item in history[boundary:]]
+        archived, active = [self._summary_safe_message(item) for item in history[:boundary]], [dict(item) for item in history[boundary:]]
         compacted = self._timed("tool_compaction", self._compact_tools, active)
 
         summary = self._timed("conversation_summary", self._summarize_history, archived)
@@ -401,8 +425,9 @@ class ContextManager:
 
         # Large current-turn user input is summarized in bounded token-counted chunks, never silently cut.
         user_index = next((index for index in range(len(messages) - 1, 0, -1) if messages[index].get("role") == "user"), None)
-        if (final_tokens > input_budget and user_index is not None
-                and self._count_text(messages[user_index].get("content") or "") > self.config.summary_input_tokens):
+        current_content = messages[user_index].get("content") if user_index is not None else ""
+        if (final_tokens > input_budget and user_index is not None and isinstance(current_content, str)
+                and self._count_text(current_content) > self.config.summary_input_tokens):
             user_text = messages[user_index].get("content") or ""
             prefix = messages[:user_index]
             suffix = messages[user_index + 1:]
